@@ -65,6 +65,19 @@ logging.basicConfig(
 )
 logger = logging.getLogger("booking-bot")
 
+try:
+    from logging.handlers import RotatingFileHandler
+
+    LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot.log")
+    _file_handler = RotatingFileHandler(LOG_FILE, maxBytes=1_000_000, backupCount=3,
+                                        encoding="utf-8")
+    _file_handler.setFormatter(logging.Formatter(
+        "%(asctime)s | %(levelname)-8s | %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
+    logger.addHandler(_file_handler)
+except Exception as exc:
+    LOG_FILE = ""
+    print(f"[WARN] Файловый лог недоступен: {exc}")
+
 
 def env_int(name: str, default: int = 0) -> int:
     raw = (os.getenv(name) or "").strip()
@@ -115,7 +128,7 @@ MAX_MSG_LEN = 3500
 STUDIO_NAME = (os.getenv("STUDIO_NAME") or "Beauty Studio").strip() or "Beauty Studio"
 STUDIO_ADDRESS = (os.getenv("STUDIO_ADDRESS") or "Махачкала, просп. Имама Шамиля, 93").strip()
 STUDIO_HOURS = (os.getenv("STUDIO_HOURS") or "ежедневно 9:00–19:00").strip()
-STUDIO_CONTACT = (os.getenv("STUDIO_CONTACT") or "").strip()
+STUDIO_CONTACT = (os.getenv("STUDIO_CONTACT") or "Telegram: @Yumiii3_3").strip()
 COVER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cover.jpg")
 
 
@@ -219,6 +232,27 @@ def init_db() -> None:
                     )
                 """)
                 cur.execute("""
+                    CREATE TABLE IF NOT EXISTS cancellations (
+                        id SERIAL PRIMARY KEY,
+                        slot_id BIGINT,
+                        user_id BIGINT NOT NULL,
+                        client_name TEXT,
+                        service_name TEXT,
+                        price INTEGER,
+                        date TEXT,
+                        time TEXT,
+                        cancelled_at TEXT NOT NULL
+                    )
+                """)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS chat_screens (
+                        chat_id    BIGINT PRIMARY KEY,
+                        message_id BIGINT NOT NULL,
+                        is_photo   BOOLEAN NOT NULL DEFAULT FALSE,
+                        updated_at TEXT
+                    )
+                """)
+                cur.execute("""
                     CREATE TABLE IF NOT EXISTS config (
                         key TEXT PRIMARY KEY,
                         value TEXT
@@ -287,6 +321,14 @@ def init_db() -> None:
                 except Exception as exc:
                     cur.execute("ROLLBACK TO SAVEPOINT migr_rslot")
                     logger.warning("Миграция reminders.slot_id: %s", exc)
+                cur.execute("SAVEPOINT migr_rkind")
+                try:
+                    cur.execute("ALTER TABLE reminders ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'plain'")
+                    cur.execute("RELEASE SAVEPOINT migr_rkind")
+                    logger.info("Миграция reminders.kind: ок")
+                except Exception as exc:
+                    cur.execute("ROLLBACK TO SAVEPOINT migr_rkind")
+                    logger.warning("Миграция reminders.kind: %s", exc)
                 cur.execute("SAVEPOINT migr_qconf")
                 try:
                     cur.execute("ALTER TABLE questions ADD COLUMN IF NOT EXISTS confirmation_message_id BIGINT")
@@ -304,6 +346,18 @@ def init_db() -> None:
                     cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_slots_unique ON slots (service_id, date, time)")
                 except Exception as exc:
                     logger.warning("Не удалось создать уникальный индекс: %s", exc)
+                for index_sql in (
+                    "CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders (is_sent, remind_time)",
+                    "CREATE INDEX IF NOT EXISTS idx_cancel_user ON cancellations (user_id, date)",
+                ):
+                    cur.execute("SAVEPOINT migr_idx")
+                    try:
+                        cur.execute(index_sql)
+                        cur.execute("RELEASE SAVEPOINT migr_idx")
+                        logger.info("Индекс готов: %s", index_sql.split(" ON ")[-1])
+                    except Exception as exc:
+                        cur.execute("ROLLBACK TO SAVEPOINT migr_idx")
+                        logger.warning("Индекс не создан (%s): %s", index_sql, exc)
         logger.info("База данных PostgreSQL готова")
     except Exception as exc:
         logger.exception("КРИТИЧЕСКАЯ ошибка init_db: %s", exc)
@@ -389,6 +443,41 @@ def booking_status(date_iso: str, time_hm: str) -> str:
     except (TypeError, ValueError):
         pass
     return "✅ Подтверждена"
+
+
+def days_left_text(date_iso: str) -> str:
+    try:
+        moment = datetime.strptime(date_iso, "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return ""
+    delta = (moment - now_local().date()).days
+    if delta == 0:
+        return "сегодня"
+    if delta == 1:
+        return "завтра"
+    if delta < 0:
+        return ""
+    if 10 <= delta % 100 <= 20:
+        word = "дней"
+    elif delta % 10 == 1:
+        word = "день"
+    elif 2 <= delta % 10 <= 4:
+        word = "дня"
+    else:
+        word = "дней"
+    return f"через {delta} {word}"
+
+
+MOVE_CUTOFF_HOURS = 2
+
+
+def can_move(slot) -> bool:
+    """Перенос разрешён, пока до записи остаётся не меньше 2 часов."""
+    try:
+        moment = datetime.strptime(f"{slot['date']} {slot['time']}", "%Y-%m-%d %H:%M")
+    except (KeyError, TypeError, ValueError):
+        return False
+    return now_local().replace(tzinfo=None) <= moment - timedelta(hours=MOVE_CUTOFF_HOURS)
 
 
 def date_button_label(date_iso: str, count: int) -> str:
@@ -607,6 +696,59 @@ def _safe_delete(chat_id: int, message_id) -> None:
         logger.debug("Не удалось удалить сообщение %s в %s: %s", message_id, chat_id, exc)
 
 
+def _screen_id(chat_id: int):
+    """Текущий экран чата. Поднимается из базы после перезапуска бота."""
+    if chat_id in _screens:
+        return _screens[chat_id]
+    row = q_one("SELECT message_id, is_photo FROM chat_screens WHERE chat_id = %s", (chat_id,))
+    if not row:
+        return None
+    _screens[chat_id] = row["message_id"]
+    if row["is_photo"]:
+        _photo_screens[chat_id] = row["message_id"]
+    return row["message_id"]
+
+
+def _screen_is_photo(chat_id: int) -> bool:
+    mid = _screen_id(chat_id)
+    return bool(mid) and _photo_screens.get(chat_id) == mid
+
+
+def _screen_clear(chat_id: int):
+    mid = _screen_id(chat_id)
+    _screens.pop(chat_id, None)
+    _photo_screens.pop(chat_id, None)
+    q_exec("DELETE FROM chat_screens WHERE chat_id = %s", (chat_id,))
+    return mid
+
+
+def _remember_id(chat_id: int, message_id, photo: bool = False) -> None:
+    mid = _message_id(message_id)
+    if not mid:
+        return
+    _screens[chat_id] = mid
+    if photo:
+        _photo_screens[chat_id] = mid
+    else:
+        _photo_screens.pop(chat_id, None)
+    q_exec("""
+        INSERT INTO chat_screens (chat_id, message_id, is_photo, updated_at)
+        VALUES (%s, %s, %s, %s)
+        ON CONFLICT (chat_id) DO UPDATE
+        SET message_id = excluded.message_id,
+            is_photo = excluded.is_photo,
+            updated_at = excluded.updated_at
+    """, (chat_id, mid, bool(photo), now_local().strftime("%Y-%m-%d %H:%M")))
+
+
+def _drop_prompt(chat_id: int, message_id) -> None:
+    """Удаляет приглашение, если его не перепишет send_screen."""
+    mid = _message_id(message_id)
+    if not mid or _message_id(_screen_id(chat_id)) == mid:
+        return
+    _safe_delete(chat_id, mid)
+
+
 def _delete_ids(chat_id: int, ids) -> None:
     seen = set()
     for value in ids:
@@ -648,8 +790,7 @@ def _clear_active(chat_id: int) -> None:
     ids.extend(_portfolio_messages.pop(chat_id, []))
     ids.append(_pop_id(_cover_messages, chat_id))
     ids.append(_pop_id(_question_prompts, chat_id))
-    ids.append(_screens.pop(chat_id, None))
-    _photo_screens.pop(chat_id, None)
+    ids.append(_screen_clear(chat_id))
     _delete_ids(chat_id, ids)
 
 
@@ -658,38 +799,34 @@ def _cleanup_question(chat_id: int, keep_message_id, extra_user_message_id=None)
     if extra_user_message_id:
         ids.append(extra_user_message_id)
     ids.append(_pop_id(_question_prompts, chat_id))
-    old_screen = _screens.pop(chat_id, None)
+    old_screen = _screen_clear(chat_id)
     keep = _message_id(keep_message_id)
     if old_screen and _message_id(old_screen) != keep:
         ids.append(old_screen)
-    _screens[chat_id] = keep
-    _photo_screens.pop(chat_id, None)
+    if keep:
+        _remember_id(chat_id, keep)
     _delete_ids(chat_id, ids)
 
 
 def _remember_screen(chat_id: int, message, photo: bool = False) -> None:
     if message is None:
         return
-    _screens[chat_id] = message.message_id
-    if photo:
-        _photo_screens[chat_id] = message.message_id
-    else:
-        _photo_screens.pop(chat_id, None)
+    _remember_id(chat_id, getattr(message, "message_id", None), photo)
 
 
 def send_screen(chat_id: int, text: str, reply_markup=None):
+    _drop_question_prompt(chat_id)
     if isinstance(reply_markup, (types.ReplyKeyboardMarkup, types.ReplyKeyboardRemove, types.ForceReply)):
-        old_id = _message_id(_screens.get(chat_id))
+        old_id = _message_id(_screen_id(chat_id))
         message = safe_send(chat_id, text, reply_markup)
         if message and old_id and old_id != message.message_id:
             _safe_delete(chat_id, old_id)
         _remember_screen(chat_id, message)
         return message
-    message_id = _screens.get(chat_id)
-    if message_id and _photo_screens.get(chat_id) == message_id:
+    message_id = _message_id(_screen_id(chat_id))
+    if message_id and _screen_is_photo(chat_id):
         _safe_delete(chat_id, message_id)
-        _screens.pop(chat_id, None)
-        _photo_screens.pop(chat_id, None)
+        _screen_clear(chat_id)
         message_id = None
     if message_id:
         try:
@@ -726,13 +863,26 @@ def safe_edit(call, text: str, reply_markup=None):
         logger.debug("edit_message_text не удался (%s), отправляю новое сообщение", exc)
         chat_id = call.message.chat.id
         old_id = getattr(call.message, "message_id", None)
+        _screen_id(chat_id)
         if old_id and _photo_screens.get(chat_id) == old_id:
             _safe_delete(chat_id, old_id)
-            _screens.pop(chat_id, None)
-            _photo_screens.pop(chat_id, None)
+            _screen_clear(chat_id)
         message = safe_send(chat_id, text, reply_markup)
         _remember_screen(chat_id, message)
         return message
+
+
+def _call_screen(call, text: str, reply_markup=None):
+    """Ответ на нажатие кнопки: картинку убираем, текстовый экран правим."""
+    msg = getattr(call, "message", None)
+    if msg is not None and (getattr(msg, "photo", None) or getattr(msg, "document", None)
+                            or getattr(msg, "video", None)):
+        chat_id = msg.chat.id
+        _safe_delete(chat_id, msg.message_id)
+        if _message_id(_screen_id(chat_id)) == _message_id(msg.message_id):
+            _screen_clear(chat_id)
+        return send_screen(chat_id, text, reply_markup)
+    return safe_edit(call, text, reply_markup)
 
 
 # ==========================================================
@@ -743,8 +893,8 @@ BANNER_W = 900
 _BANNER_BG = "#f6eddd"
 _BANNER_CARD = "#fffdf7"
 _BANNER_BORDER = "#e0cbaa"
-_BANNER_INK = "#3b2a1e"
-_BANNER_MUTED = "#8a7460"
+_BANNER_INK = "#282320"
+_BANNER_MUTED = "#73665c"
 _BANNER_GOLD = "#b08a52"
 _BANNER_GREEN = "#3f8f69"
 _BANNER_GREEN_BG = "#eef6f0"
@@ -759,9 +909,17 @@ def _banner_font(name, size):
         path = os.path.join(base, name)
         if os.path.exists(path):
             try:
-                return ImageFont.truetype(path, size)
+                font = ImageFont.truetype(path, size)
+                if "Lora" in name:
+                    try:
+                        font.set_variation_by_name("Bold")
+                    except Exception:
+                        pass
+                return font
             except Exception:
                 continue
+    if name.startswith("Lora"):
+        return _banner_font("DejaVuSerif-Bold.ttf", size)
     return None
 
 
@@ -826,7 +984,7 @@ def render_success_banner(master, service, date_line, price, code, name=""):
     if not PIL_OK:
         return None
     sub_f = _banner_font("DejaVuSans.ttf", 26)
-    code_f = _banner_font("DejaVuSerif-Bold.ttf", 30)
+    code_f = _banner_font("Lora-Bold.ttf", 30)
     if not (sub_f and code_f):
         return None
 
@@ -841,12 +999,12 @@ def render_success_banner(master, service, date_line, price, code, name=""):
     measure = ImageDraw.Draw(Image.new("RGB", (10, 10)))
     title_f = None
     for size in (40, 36, 32, 28, 26):
-        font = _banner_font("DejaVuSerif-Bold.ttf", size)
+        font = _banner_font("Lora-Bold.ttf", size)
         if font and _banner_tw(measure, title, font) <= BANNER_W - 150:
             title_f = font
             break
     if not title_f:
-        title_f = _banner_font("DejaVuSerif-Bold.ttf", 26)
+        title_f = _banner_font("Lora-Bold.ttf", 26)
     if not title_f:
         return None
 
@@ -865,7 +1023,7 @@ def render_reminder_banner(master, when, rows, note):
     if not PIL_OK:
         return None
     kick_f = _banner_font("DejaVuSans-Bold.ttf", 18)
-    title_f = _banner_font("DejaVuSerif-Bold.ttf", 32)
+    title_f = _banner_font("Lora-Bold.ttf", 32)
     text_f = _banner_font("DejaVuSans.ttf", 24)
     label_f = _banner_font("DejaVuSans.ttf", 24)
     value_f = _banner_font("DejaVuSans-Bold.ttf", 24)
@@ -918,22 +1076,58 @@ def notify_admin(text: str, reply_markup=None) -> None:
 
 
 _error_alert_times: dict = {}
+_error_queue: list = []
 
 
-def alert_admin_error(context: str, exc: Exception = None) -> None:
-    if not ADMIN_ID:
-        return
-    now_ts = time.time()
-    if now_ts - _error_alert_times.get("__global__", 0) < 60:
-        return
-    if now_ts - _error_alert_times.get(context, 0) < 300:
-        return
-    _error_alert_times["__global__"] = now_ts
-    _error_alert_times[context] = now_ts
-    if len(_error_alert_times) > 200:
-        _error_alert_times.clear()
-        _error_alert_times["__global__"] = now_ts
-        _error_alert_times[context] = now_ts
+_ERROR_HINTS = (
+    ("Инициализация базы",
+     "Бот не смог подготовить базу при запуске. Проверьте, что база доступна и пароль верный."),
+    ("Бронирование слота",
+     "Клиент не смог записаться, слот остался свободным. Проверьте базу и свободные места."),
+    ("Кнопка:",
+     "Клиент нажал кнопку, и действие не выполнилось. Напишите ему — он видел сбой."),
+    ("Шаг:",
+     "Клиент вводил данные, и бот их не принял. Ничего не сохранилось — попросите повторить."),
+    ("Планировщик напоминаний",
+     "Напоминания не ушли. Клиенты могут не узнать о записи — проверьте их вручную."),
+    ("Веб-сервер",
+     "Не отвечает проверка «бот жив». На записи это не влияет, но мониторинг может ругаться."),
+    ("Проверка токена",
+     "Telegram не принял токен бота. Бот не заработает, пока токен не заменят."),
+    ("Polling",
+     "Пропала связь с Telegram. Бот временно не отвечает; обычно восстанавливается сам."),
+)
+
+_EXC_HINTS = (
+    ("Timeout", "не дождались ответа — медленная сеть или тяжёлый запрос"),
+    ("Connection", "нет связи с внешним сервисом"),
+    ("UndefinedColumn", "в базе нет нужного столбца — не прошла миграция"),
+    ("UndefinedTable", "в базе нет нужной таблицы"),
+    ("UniqueViolation", "запись с такими данными уже есть"),
+    ("ForeignKeyViolation", "ссылка на запись, которой нет"),
+    ("OperationalError", "база недоступна или запрос не выполнился"),
+    ("KeyError", "в данных не оказалось нужного поля"),
+    ("ValueError", "пришло неожиданное значение"),
+    ("TypeError", "пришло значение не того типа"),
+)
+
+
+def _human_hint(context: str, exc: Exception = None) -> str:
+    lines = []
+    for prefix, hint in _ERROR_HINTS:
+        if context.startswith(prefix):
+            lines.append(hint)
+            break
+    if exc is not None:
+        name = type(exc).__name__.lower()
+        for key, hint in _EXC_HINTS:
+            if key.lower() in name:
+                lines.append(f"Причина: {hint}.")
+                break
+    return "\n".join(lines)
+
+
+def _error_text(context: str, exc: Exception = None) -> str:
     detail = ""
     if exc is not None:
         detail = f"{type(exc).__name__}: {exc}"[:700]
@@ -945,9 +1139,45 @@ def alert_admin_error(context: str, exc: Exception = None) -> None:
     text = (f"⚠️ <b>Ошибка в боте</b>\n\n"
             f"🕒 {now_local().strftime('%d.%m.%Y %H:%M:%S')}\n"
             f"📍 {esc(context)}")
+    hint = _human_hint(context, exc)
+    if hint:
+        text += "\n\n💡 " + esc(hint)
     if detail:
         text += f"\n\n<code>{esc(detail)}</code>"
+    return text
+
+
+def _send_alert(context: str, text: str, now_ts: float = None) -> None:
+    now_ts = now_ts or time.time()
+    _error_alert_times["__global__"] = now_ts
+    _error_alert_times[context] = now_ts
+    if len(_error_alert_times) > 200:
+        _error_alert_times.clear()
+        _error_alert_times["__global__"] = now_ts
+        _error_alert_times[context] = now_ts
     safe_send(ADMIN_ID, text)
+
+
+def alert_admin_error(context: str, exc: Exception = None) -> None:
+    if not ADMIN_ID:
+        return
+    now_ts = time.time()
+    if now_ts - _error_alert_times.get(context, 0) < 300:
+        return
+    text = _error_text(context, exc)
+    if now_ts - _error_alert_times.get("__global__", 0) < 60:
+        if not any(ctx == context for ctx, _ in _error_queue):
+            _error_queue.append((context, text))
+            logger.info("Алерт отложен до окна: %s", context)
+        return
+    _send_alert(context, text, now_ts)
+
+
+def flush_error_queue() -> None:
+    """Отправляет отложенные алерты, как только прошла минута."""
+    while _error_queue and time.time() - _error_alert_times.get("__global__", 0) >= 60:
+        context, text = _error_queue.pop(0)
+        _send_alert(context, text)
 
 
 # ==========================================================
@@ -1059,12 +1289,12 @@ def show_services_screen(chat_id: int, user_id: int) -> None:
     _clear_active(chat_id)
     kb = services_kb("svc")
     if not kb.keyboard:
-        safe_send(chat_id, "😔 Пока нет доступных услуг. Загляни чуть позже.", main_menu(user_id))
+        send_screen(chat_id, "Пока нет доступных услуг. Загляни чуть позже.", main_menu(user_id))
         return
     kb.row(types.InlineKeyboardButton("◀️ В меню", callback_data="back_to_main"))
     send_screen(
         chat_id,
-        "Шаг 1 из 4\n\n<b>Выбери услугу</b>\nПокажу свободное время и цену.",
+        "Шаг 1 из 5\n\n💅 <b>Выбери услугу</b>\nПокажу свободное время и цену.",
         kb,
     )
 
@@ -1081,18 +1311,31 @@ def bookings_view(user_id: int):
             kb,
         )
 
-    lines = ["📋 <b>Мои записи</b>", f"Активных: <b>{len(rows)}</b>", ""]
+    lines = ["📋 <b>Мои записи</b>", f"Активных: <b>{len(rows)}</b>"]
     kb = types.InlineKeyboardMarkup()
     for row in rows:
         service = esc(row["service_name"] or "услуга")
-        lines.append(f"<b>{service}</b> · {fmt_price(row['price'])}")
-        lines.append(f"📅 {fmt_date(row['date'])} · {esc(row['time'])}")
-        lines.append(booking_status(row["date"], row["time"]))
+        left = days_left_text(row["date"])
+        status = booking_status(row["date"], row["time"])
         lines.append("")
-        label = f"🚫 Отменить · {fmt_date_short(row['date'])} {row['time']}"
-        kb.add(types.InlineKeyboardButton(btn_text(label), callback_data=f"cxl:{row['id']}"))
-    kb.add(types.InlineKeyboardButton("➕ Записаться ещё", callback_data="start:book"))
-    kb.add(types.InlineKeyboardButton("🏠 В меню", callback_data="back_to_main"))
+        lines.append(f"💅 <b>{service}</b> · {fmt_price(row['price'])}")
+        lines.append(f"📅 {fmt_date(row['date'])} · {esc(row['time'])}")
+        lines.append(f"{status} · {left}" if left else status)
+        if not can_move(row):
+            lines.append("Перенос закрыт: до записи меньше 2 часов")
+        lines.append(f"📍 {esc(STUDIO_ADDRESS)}")
+        lines.append(f"🔖 Код записи AB-{int(row['id']):04d}")
+        nav = []
+        if can_move(row):
+            nav.append(types.InlineKeyboardButton(
+                "🕒 Перенести", callback_data=f"mv:{row['id']}"))
+        nav.append(types.InlineKeyboardButton(
+            "❌ Отменить", callback_data=f"cxl:{row['id']}"))
+        kb.row(*nav)
+    kb.row(
+        types.InlineKeyboardButton("➕ Записаться ещё", callback_data="start:book"),
+        types.InlineKeyboardButton("🏠 В меню", callback_data="back_to_main"),
+    )
     return "\n".join(lines).strip(), kb
 
 
@@ -1205,6 +1448,15 @@ def free_slots_on_date(service_id: int, date_iso: str) -> list:
     return [row for row in rows if _time_free(row["time"], length, windows)]
 
 
+def all_slots_on_date(service_id: int, date_iso: str) -> list:
+    return q_all("""
+        SELECT id, time, is_booked
+        FROM slots
+        WHERE service_id = %s AND date = %s
+        ORDER BY time
+    """, (service_id, date_iso))
+
+
 def my_bookings(user_id: int) -> list:
     return q_all("""
         SELECT s.id, s.date, s.time, sv.name AS service_name, sv.price AS price, sv.duration AS duration
@@ -1308,7 +1560,15 @@ def book_slot(slot_id: int, user_id: int, client_name: str):
 def unbook_slot(slot_id: int, user_id: int, force: bool = False) -> bool:
     try:
         with get_conn() as conn:
-            with conn.cursor() as cur:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT s.id, s.client_id, s.client_name, s.date, s.time,
+                           sv.name AS service_name, sv.price
+                    FROM slots s
+                    LEFT JOIN services sv ON sv.id = s.service_id
+                    WHERE s.id = %s
+                """, (slot_id,))
+                slot = cur.fetchone()
                 if force:
                     cur.execute(
                         "UPDATE slots SET is_booked = 0, client_id = NULL, client_name = NULL "
@@ -1317,10 +1577,116 @@ def unbook_slot(slot_id: int, user_id: int, force: bool = False) -> bool:
                     cur.execute(
                         "UPDATE slots SET is_booked = 0, client_id = NULL, client_name = NULL "
                         "WHERE id = %s AND is_booked = 1 AND client_id = %s", (slot_id, user_id))
-                return cur.rowcount == 1
+                if cur.rowcount != 1:
+                    return False
+                if slot and slot["client_id"]:
+                    log_cancellation(cur, slot)
+                return True
     except Exception as exc:
         logger.exception("Ошибка отмены слота %s: %s", slot_id, exc)
         return False
+
+
+def confirm_visit(call, slot_id: int) -> None:
+    user_id = call.from_user.id
+    slot = get_slot(slot_id)
+    if not slot or not slot["is_booked"] or slot["client_id"] != user_id:
+        _call_screen(call, "⚠️ Эта запись не найдена или уже отменена.")
+        return
+    q_exec("UPDATE reminders SET is_sent = 1 WHERE slot_id = %s AND is_sent = 0", (slot_id,))
+    _call_screen(
+        call,
+        "✅ <b>Спасибо, ждём вас!</b>\n\n"
+        f"💅 {esc(slot['service_name'] or 'услуга')}\n"
+        f"🗓 {fmt_date(slot['date'])} в {esc(slot['time'])}\n"
+        f"📍 {esc(STUDIO_ADDRESS)}",
+        types.InlineKeyboardMarkup().add(
+            types.InlineKeyboardButton("📋 Мои записи", callback_data="my:list")),
+    )
+    notify_admin(f"✅ {esc(slot['client_name'] or user_id)} подтвердил(а) запись: "
+                 f"{fmt_date(slot['date'])} в {esc(slot['time'])}")
+
+
+def cancel_visit(call, slot_id: int) -> None:
+    user_id = call.from_user.id
+    slot = get_slot(slot_id)
+    if not slot or not slot["is_booked"] or slot["client_id"] != user_id:
+        _call_screen(call, "⚠️ Эта запись не найдена или уже отменена.")
+        return
+    if not unbook_slot(slot_id, user_id):
+        _call_screen(call, "⚠️ Не удалось отменить — попробуйте в «Моих записях».")
+        return
+    q_exec("UPDATE reminders SET is_sent = 1 WHERE slot_id = %s AND is_sent = 0", (slot_id,))
+    _call_screen(
+        call,
+        "❌ <b>Запись отменена</b>\n\n"
+        f"💅 {esc(slot['service_name'] or 'услуга')}\n"
+        f"🗓 {fmt_date(slot['date'])} в {esc(slot['time'])}\n\n"
+        "Записаться снова можно в любой момент.",
+        types.InlineKeyboardMarkup().add(
+            types.InlineKeyboardButton("📅 Записаться", callback_data="start:book")),
+    )
+    notify_admin(f"❌ Отмена: {esc(slot['client_name'] or user_id)} — "
+                 f"{fmt_date(slot['date'])} в {esc(slot['time'])}")
+
+
+def move_booking(old_slot_id: int, new_slot_id: int, user_id: int):
+    """Переносит запись на другой слот. True — успех, "busy" — занято, None — ошибка."""
+    try:
+        with get_conn() as conn:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT id, service_id, date, time, is_booked, client_id, client_name
+                    FROM slots
+                    WHERE id IN (%s, %s)
+                    FOR UPDATE
+                """, (old_slot_id, new_slot_id))
+                rows = {row["id"]: row for row in cur.fetchall()}
+                old = rows.get(old_slot_id)
+                new = rows.get(new_slot_id)
+                if not old or not new:
+                    return None
+
+                cur.execute("SELECT duration, break_min FROM services WHERE id = %s",
+                            (new["service_id"],))
+                service = cur.fetchone() or {}
+                new["duration"] = service.get("duration")
+                new["break_min"] = service.get("break_min")
+                if not old["is_booked"] or old["client_id"] != user_id:
+                    return None
+                if old["service_id"] != new["service_id"] or old["id"] == new["id"]:
+                    return None
+                if new["is_booked"]:
+                    return "busy"
+
+                length = int(new["duration"] or 0) + int(new["break_min"] or 0)
+                start = hm_to_min(new["time"])
+                end = start + length
+                cur.execute("""
+                    SELECT id, time, is_booked FROM slots
+                    WHERE service_id = %s AND date = %s
+                    FOR UPDATE
+                """, (new["service_id"], new["date"]))
+                for row in cur.fetchall():
+                    if row["id"] in (old_slot_id, new_slot_id) or not row["is_booked"]:
+                        continue
+                    busy_start = hm_to_min(row["time"])
+                    if start < busy_start + length and busy_start < end:
+                        return "busy"
+
+                cur.execute(
+                    "UPDATE slots SET is_booked = 0, client_id = NULL, client_name = NULL WHERE id = %s",
+                    (old_slot_id,))
+                cur.execute("""
+                    UPDATE slots SET is_booked = 1, client_id = %s, client_name = %s
+                    WHERE id = %s AND is_booked = 0
+                """, (user_id, (old["client_name"] or "")[:100], new_slot_id))
+                if cur.rowcount != 1:
+                    return "busy"
+                return True
+    except Exception as exc:
+        logger.exception("Ошибка переноса %s -> %s: %s", old_slot_id, new_slot_id, exc)
+        return None
 
 
 def save_client(user_id: int, name: str, username: str = "") -> None:
@@ -1346,6 +1712,23 @@ def set_client_note(user_id: int, note: str) -> None:
     """, (user_id, (note or "").strip()[:1000]))
 
 
+def set_client_name(user_id: int, name: str) -> None:
+    q_exec("""
+        INSERT INTO clients (user_id, name) VALUES (%s, %s)
+        ON CONFLICT (user_id) DO UPDATE SET name = excluded.name
+    """, (user_id, (name or "").strip()[:100]))
+
+
+def client_label(row) -> str:
+    name = (row["name"] or "").strip()
+    if name:
+        return name
+    username = (row["username"] or "").strip()
+    if username:
+        return f"@{username}"
+    return f"Клиент {row['user_id']}"
+
+
 def set_client_blacklist(user_id: int, flag: bool) -> None:
     q_exec("""
         INSERT INTO clients (user_id, is_blacklisted) VALUES (%s, %s)
@@ -1369,14 +1752,44 @@ def is_client_blacklisted(user_id: int) -> bool:
 def client_stats(user_id: int):
     today = today_str()
     return q_one("""
-        SELECT COUNT(*) AS visits,
-               MAX(s.date) FILTER (WHERE s.date <= %s) AS last_date,
-               MIN(s.date) FILTER (WHERE s.date >= %s) AS next_date,
-               COALESCE(SUM(sv.price), 0) AS total
+        SELECT COUNT(*) FILTER (WHERE s.date < %s) AS visits,
+               MIN(s.date) FILTER (WHERE s.date < %s) AS first_date,
+               MAX(s.date) FILTER (WHERE s.date < %s) AS last_date,
+               COALESCE(SUM(sv.price) FILTER (WHERE s.date < %s), 0) AS total,
+               MIN(s.date) FILTER (WHERE s.date >= %s) AS next_date
         FROM slots s
         LEFT JOIN services sv ON sv.id = s.service_id
         WHERE s.is_booked = 1 AND s.client_id = %s
-    """, (today, today, user_id))
+    """, (today, today, today, today, today, user_id))
+
+
+def client_visits(user_id: int, limit: int = 5):
+    return q_all("""
+        SELECT s.date, s.time, sv.name AS service_name, sv.price
+        FROM slots s
+        LEFT JOIN services sv ON sv.id = s.service_id
+        WHERE s.is_booked = 1 AND s.client_id = %s AND s.date < %s
+        ORDER BY s.date DESC, s.time DESC
+        LIMIT %s
+    """, (user_id, today_str(), limit))
+
+
+def client_cancel_stats(user_id: int):
+    return q_one("""
+        SELECT COUNT(*) AS n, MAX(date) AS last_date
+        FROM cancellations
+        WHERE user_id = %s
+    """, (user_id,))
+
+
+def log_cancellation(cur, slot) -> None:
+    cur.execute("""
+        INSERT INTO cancellations (slot_id, user_id, client_name, service_name,
+                                   price, date, time, cancelled_at)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+    """, (slot["id"], slot["client_id"], slot["client_name"], slot["service_name"],
+          slot["price"], slot["date"], slot["time"],
+          now_local().strftime("%Y-%m-%d %H:%M")))
 
 
 def client_card_text(client) -> str:
@@ -1385,21 +1798,38 @@ def client_card_text(client) -> str:
     username = f"@{client['username']}" if client.get("username") else "—"
     stats = client_stats(user_id) or {}
     visits = stats.get("visits") or 0
+    first_date = fmt_date(stats["first_date"]) if stats.get("first_date") else "—"
     last_date = fmt_date(stats["last_date"]) if stats.get("last_date") else "—"
     next_date = fmt_date(stats["next_date"]) if stats.get("next_date") else "—"
-    total = stats.get("total") or 0
+    total = int(stats.get("total") or 0)
     note = (client.get("notes") or "").strip()
-    blocked = bool(client.get("is_blacklisted"))
-    status_line = "🚫 <b>В чёрном списке</b>\n" if blocked else ""
-    return (f"👤 <b>{esc(name)}</b>\n"
-            f"{esc(username)} · id {user_id}\n"
-            f"{status_line}"
-            f"\n"
-            f"📅 Записей: <b>{visits}</b>\n"
-            f"🕓 Последний визит: {esc(last_date)}\n"
-            f"⏭ Ближайшая запись: {esc(next_date)}\n"
-            f"💰 Всего: <b>{total} ₽</b>\n\n"
-            f"🗒 <b>Заметка</b>\n{esc(note) if note else '—'}")
+
+    lines = [f"👤 <b>{esc(name)}</b>",
+             f"{esc(username)} · id {user_id}"]
+    if client.get("is_blacklisted"):
+        lines.append("🚫 <b>В чёрном списке</b>")
+    lines += ["",
+              f"📅 Визитов: <b>{visits}</b> · <b>{esc(fmt_price(total))}</b>",
+              f"🕓 Первый: {esc(first_date)} · последний: {esc(last_date)}",
+              f"⏭ Ближайшая запись: {esc(next_date)}"]
+
+    cancels = client_cancel_stats(user_id) or {}
+    n_cancel = cancels.get("n") or 0
+    if n_cancel:
+        last_cancel = fmt_date(cancels["last_date"]) if cancels.get("last_date") else "—"
+        lines.append(f"🚫 Отмен: <b>{n_cancel}</b> · последняя {esc(last_cancel)}")
+
+    lines += ["", "🗓 <b>Последние визиты</b>"]
+    recent = client_visits(user_id, 5)
+    if recent:
+        for row in recent:
+            lines.append(f"• {esc(fmt_date(row['date']))} — "
+                         f"{esc(row['service_name'] or 'услуга')}, {esc(fmt_price(row['price']))}")
+    else:
+        lines.append("— пока не было")
+
+    lines += ["", "🗒 <b>Заметка</b>", esc(note) if note else "—"]
+    return "\n".join(lines)
 
 
 def client_card_kb(user_id: int) -> types.InlineKeyboardMarkup:
@@ -1408,6 +1838,7 @@ def client_card_kb(user_id: int) -> types.InlineKeyboardMarkup:
         kb.add(types.InlineKeyboardButton("✅ Убрать из чёрного списка", callback_data=f"unbl:{user_id}"))
     else:
         kb.add(types.InlineKeyboardButton("🚫 В чёрный список", callback_data=f"bl:{user_id}"))
+    kb.add(types.InlineKeyboardButton("✏️ Изменить имя", callback_data=f"clname:{user_id}"))
     kb.add(types.InlineKeyboardButton("✏️ Изменить заметку", callback_data=f"clnote:{user_id}"))
     kb.add(types.InlineKeyboardButton("◀️ К клиентам", callback_data="adm:clients"))
     kb.add(types.InlineKeyboardButton("⚙️ Меню", callback_data="adm:menu"))
@@ -1417,24 +1848,63 @@ def client_card_kb(user_id: int) -> types.InlineKeyboardMarkup:
 def show_client_card(call, user_id: int) -> None:
     client = get_client(user_id)
     if not client:
-        safe_edit(call, "🤔 Клиент не найден.", admin_menu_kb())
+        safe_edit(call, "Клиент не найден.", admin_menu_kb())
         return
     safe_edit(call, client_card_text(client), client_card_kb(user_id))
 
 
-def clients_list_kb(rows) -> types.InlineKeyboardMarkup:
+CLIENTS_PAGE = 10
+
+
+def clients_list_kb(rows, offset: int = 0, total: int = 0) -> types.InlineKeyboardMarkup:
     kb = types.InlineKeyboardMarkup()
     kb.add(types.InlineKeyboardButton("🔎 Найти по имени", callback_data="adm:clients_find"))
     kb.add(types.InlineKeyboardButton("🚫 Чёрный список", callback_data="adm:blacklist"))
     for row in rows:
-        name = (row["name"] or "").strip() or f"Клиент {row['user_id']}"
         mark = " 🚫" if row.get("is_blacklisted") else ""
         if (row["notes"] or "").strip():
             mark += " 📝"
-        label = f"{name}{mark}".replace("\n", " ").replace("\r", " ")[:60]
+        label = f"{client_label(row)}{mark}".replace("\n", " ").replace("\r", " ")[:60]
         kb.add(types.InlineKeyboardButton(label, callback_data=f"cl:{row['user_id']}"))
+    nav = []
+    if offset > 0:
+        nav.append(types.InlineKeyboardButton(
+            "‹ Назад", callback_data=f"clp:{max(0, offset - CLIENTS_PAGE)}"))
+    if total and offset + CLIENTS_PAGE < total:
+        nav.append(types.InlineKeyboardButton(
+            "Вперёд ›", callback_data=f"clp:{offset + CLIENTS_PAGE}"))
+    if nav:
+        kb.row(*nav)
     kb.add(types.InlineKeyboardButton("◀️ Назад", callback_data="adm:menu"))
     return kb
+
+
+def show_clients_page(call, offset: int = 0) -> None:
+    total_row = q_one("SELECT COUNT(*) AS n FROM clients")
+    total = int(total_row["n"]) if total_row else 0
+    if total == 0:
+        safe_edit(call, "👥 <b>Клиенты</b>\n\nПока никого нет — клиенты появятся после первой записи.",
+                  admin_menu_kb())
+        return
+    offset = max(0, min(int(offset or 0), ((total - 1) // CLIENTS_PAGE) * CLIENTS_PAGE))
+    rows = q_all("""
+        SELECT user_id, name, username, notes, is_blacklisted
+        FROM clients
+        ORDER BY (COALESCE(TRIM(name), '') = '') ASC,
+                 LOWER(COALESCE(TRIM(name), '')),
+                 LOWER(COALESCE(username, '')),
+                 user_id
+        LIMIT %s OFFSET %s
+    """, (CLIENTS_PAGE, offset))
+    pages = (total + CLIENTS_PAGE - 1) // CLIENTS_PAGE
+    page = offset // CLIENTS_PAGE + 1
+    text = ("👥 <b>Клиенты</b>\n\n"
+            "Выбери клиента, чтобы открыть карточку и заметку.")
+    if pages > 1:
+        text += f"\n\nСтр. {page} из {pages} · всего {total}"
+    else:
+        text += f"\n\nВсего: {total}"
+    safe_edit(call, text, clients_list_kb(rows, offset, total))
 
 
 # ==========================================================
@@ -1446,17 +1916,17 @@ def cmd_start(message):
     _drop_input(message)
     clear_state(message.from_user.id)
     _clear_active(message.chat.id)
-    master_line = f"👩 Мастер: <b>{esc(MASTER_NAME)}</b>\n" if MASTER_NAME else ""
-    contact_line = f"💬 {esc(STUDIO_CONTACT)}\n" if STUDIO_CONTACT else ""
     text = (
         f"<b>{esc(STUDIO_NAME)}</b>\n"
         "Красота в каждой детали.\n\n"
-        "Помогу выбрать услугу и свободное время — без звонков и переписок.\n\n"
+        "Здравствуйте! Меня зовут "
+        f"{esc(MASTER_NAME)}, я мастер маникюра.\n"
+        "Выберите удобное время, посмотрите работы\n"
+        "или спросите что угодно — отвечу лично.\n\n"
         f"📍 {esc(STUDIO_ADDRESS)}\n"
         f"🕰 {esc(STUDIO_HOURS)}\n"
-        f"{master_line}"
-        f"{contact_line}\n"
-        "Выбери, с чего начнём 👇"
+        f"👩 Мастер: <b>{esc(MASTER_NAME)}</b>\n"
+        f"💬 {esc(STUDIO_CONTACT)}"
     )
     kb = types.InlineKeyboardMarkup(row_width=2)
     kb.row(types.InlineKeyboardButton("📅 Записаться", callback_data="start:book"))
@@ -1482,7 +1952,7 @@ def cmd_start(message):
         except Exception as exc:
             logger.warning("Не удалось отправить обложку: %s", exc)
     if not photo_sent:
-        safe_send(message.chat.id, text, kb)
+        send_screen(message.chat.id, text, kb)
 
     send_screen(
         message.chat.id,
@@ -1496,7 +1966,7 @@ def cmd_cancel_state(message):
     _drop_input(message)
     clear_state(message.from_user.id)
     _clear_active(message.chat.id)
-    safe_send(message.chat.id, "🔄 Действие отменено. Выбери пункт меню 👇", main_menu(message.from_user.id))
+    send_screen(message.chat.id, "🔄 Действие отменено. Выбери пункт меню 👇", main_menu(message.from_user.id))
 
 
 @bot.message_handler(commands=["admin"])
@@ -1504,15 +1974,15 @@ def cmd_admin(message):
     _drop_input(message)
     clear_state(message.from_user.id)
     if not is_admin(message.from_user.id):
-        safe_send(message.chat.id, "⛔️ Раздел доступен только мастеру.", main_menu(message.from_user.id))
+        send_screen(message.chat.id, "⛔️ Раздел доступен только мастеру.", main_menu(message.from_user.id))
         return
-    safe_send(message.chat.id, "⚙️ <b>Админ-панель</b>\n\nВыбери раздел.", admin_menu_kb())
+    send_screen(message.chat.id, "⚙️ <b>Админ-панель</b>\n\nВыбери раздел.", admin_menu_kb())
 
 
 @bot.message_handler(commands=["myid"])
 def cmd_myid(message):
     _drop_input(message)
-    safe_send(message.chat.id, f"🆔 Твой Telegram ID: <code>{message.from_user.id}</code>")
+    send_screen(message.chat.id, f"🆔 Твой Telegram ID: <code>{message.from_user.id}</code>")
 
 
 @bot.message_handler(commands=["edit_faq"])
@@ -1522,18 +1992,18 @@ def cmd_edit_faq(message):
         return
     row = q_one("SELECT value FROM config WHERE key='faq_text'")
     current_text = row["value"] if row else "Текст не найден."
-    safe_send(message.chat.id, f"📖 <b>Текущий текст FAQ:</b>\n\n{current_text}\n\n✏️ Отправь новый текст для FAQ (одним сообщением):")
+    send_screen(message.chat.id, f"📖 <b>Текущий текст FAQ:</b>\n\n{current_text}\n\n✏️ Отправь новый текст для FAQ (одним сообщением):")
     bot.register_next_step_handler(message, save_new_faq)
 
 
 def save_new_faq(message):
     new_text = message.text.strip()
     if len(new_text) < 10:
-        safe_send(message.chat.id, "Текст слишком короткий. Попробуй ещё раз через /edit_faq.")
+        send_screen(message.chat.id, "Текст слишком короткий. Попробуй ещё раз через /edit_faq.")
         return
     q_exec("UPDATE config SET value=%s WHERE key='faq_text'", (new_text,))
     _drop_input(message)
-    safe_send(message.chat.id, "✅ Текст FAQ обновлён!")
+    send_screen(message.chat.id, "✅ Текст FAQ обновлён!")
 
 
 @bot.message_handler(commands=["my_q"])
@@ -1543,7 +2013,7 @@ def cmd_my_questions(message):
         return
     rows = q_all("SELECT id, user_id, question_text, created_at FROM questions WHERE is_answered=0 ORDER BY created_at ASC")
     if not rows:
-        safe_send(message.chat.id, "🎉 У тебя пока нет новых вопросов от клиентов.")
+        send_screen(message.chat.id, "🎉 У тебя пока нет новых вопросов от клиентов.")
         return
 
     lines = ["📋 <b>Новые вопросы от клиентов:</b>\n"]
@@ -1554,14 +2024,14 @@ def cmd_my_questions(message):
             f"✍️ Ответить (вопрос №{index})",
             callback_data=f"ans_q:{row['id']}"
         ))
-    safe_send(message.chat.id, "\n".join(lines), reply_markup=kb)
+    send_screen(message.chat.id, "\n".join(lines), reply_markup=kb)
 
 
 @bot.message_handler(commands=["info"])
 def cmd_info(message):
     _drop_input(message)
     if not is_admin(message.from_user.id):
-        safe_send(message.chat.id, "⛔️ Эта команда только для мастера.")
+        send_screen(message.chat.id, "⛔️ Эта команда только для мастера.")
         return
     text = (
         "📖 <b>Шпаргалка по командам мастера</b>\n\n"
@@ -1578,13 +2048,13 @@ def cmd_info(message):
         "🔹 <b>/my_q</b> — посмотреть все новые вопросы\n\n"
         "📍 <i>Все команды работают только для мастера.</i>"
     )
-    safe_send(message.chat.id, text, main_menu(message.from_user.id))
+    send_screen(message.chat.id, text, main_menu(message.from_user.id))
 
 
 @bot.message_handler(content_types=["photo"], func=lambda m: is_admin(m.from_user.id))
 def catch_file_id(message):
     file_id = message.photo[-1].file_id
-    safe_send(message.chat.id, f"<b>file_id получен:</b>\n<code>{file_id}</code>")
+    send_screen(message.chat.id, f"<b>file_id получен:</b>\n<code>{file_id}</code>")
 
 
 @bot.message_handler(func=lambda m: m.text == BTN_ADMIN)
@@ -1593,7 +2063,7 @@ def on_admin_button(message):
     _drop_question_prompt(message.chat.id)
     clear_state(message.from_user.id)
     if not is_admin(message.from_user.id):
-        safe_send(message.chat.id, "⛔️ Раздел доступен только мастеру.", main_menu(message.from_user.id))
+        send_screen(message.chat.id, "⛔️ Раздел доступен только мастеру.", main_menu(message.from_user.id))
         return
     _clear_active(message.chat.id)
     send_screen(message.chat.id, "⚙️ <b>Админ-панель</b>\n\nВыбери раздел.", admin_menu_kb())
@@ -1630,7 +2100,7 @@ def on_cancel_booking(message):
     _clear_active(message.chat.id)
     rows = my_bookings(message.from_user.id)
     if not rows:
-        safe_send(
+        send_screen(
             message.chat.id,
             "📭 Нет записей, которые можно отменить.\n\nСамое время выбрать время для себя.",
             main_menu(message.from_user.id),
@@ -1708,7 +2178,7 @@ def save_client_question(message):
 def cmd_stats(message):
     _drop_input(message)
     if not is_admin(message.from_user.id):
-        safe_send(message.chat.id, "⛔️ Статистика доступна только мастеру.")
+        send_screen(message.chat.id, "⛔️ Статистика доступна только мастеру.")
         return
 
     today = today_str()
@@ -1762,14 +2232,14 @@ def cmd_stats(message):
     else:
         lines.append("\n📭 На сегодня записей нет.")
 
-    safe_send(message.chat.id, "\n".join(lines), main_menu(message.from_user.id))
+    send_screen(message.chat.id, "\n".join(lines), main_menu(message.from_user.id))
 
 
 @bot.message_handler(commands=["reminders"])
 def cmd_reminders(message):
     _drop_input(message)
     if not is_admin(message.from_user.id):
-        safe_send(message.chat.id, "⛔️ Доступно только мастеру.")
+        send_screen(message.chat.id, "⛔️ Доступно только мастеру.")
         return
     rows = q_all("""
         SELECT user_id, text, remind_time
@@ -1779,29 +2249,29 @@ def cmd_reminders(message):
         LIMIT 50
     """)
     if not rows:
-        safe_send(message.chat.id, "📭 Нет ожидающих напоминаний.")
+        send_screen(message.chat.id, "📭 Нет ожидающих напоминаний.")
         return
     lines = ["⏰ <b>Ожидающие напоминания:</b>\n"]
     for row in rows:
         lines.append(f"• {esc(row['remind_time'])} — {esc(row['text'])} (id {row['user_id']})")
-    safe_send(message.chat.id, "\n".join(lines))
+    send_screen(message.chat.id, "\n".join(lines))
 
 
 @bot.message_handler(commands=["broadcast"])
 def cmd_broadcast(message):
     _drop_input(message)
     if not is_admin(message.from_user.id):
-        safe_send(message.chat.id, "⛔️ Рассылку может делать только мастер.")
+        send_screen(message.chat.id, "⛔️ Рассылку может делать только мастер.")
         return
     parts = message.text.split(maxsplit=1)
     if len(parts) < 2:
-        safe_send(message.chat.id, "📝 Напиши текст рассылки. Например: /broadcast Скидка 20%!")
+        send_screen(message.chat.id, "📝 Напиши текст рассылки. Например: /broadcast Скидка 20%!")
         return
     text = parts[1]
-    safe_send(message.chat.id, "⏳ Начинаю рассылку...")
+    send_screen(message.chat.id, "⏳ Начинаю рассылку...")
     rows = q_all("SELECT user_id FROM clients")
     if not rows:
-        safe_send(message.chat.id, "📭 У тебя пока нет клиентов для рассылки.")
+        send_screen(message.chat.id, "📭 У тебя пока нет клиентов для рассылки.")
         return
     success = 0
     fail = 0
@@ -1812,14 +2282,14 @@ def cmd_broadcast(message):
             time.sleep(0.05)
         except Exception:
             fail += 1
-    safe_send(message.chat.id, f"✅ Рассылка завершена!\n📨 Отправлено: {success}\n❌ Не доставлено: {fail}")
+    send_screen(message.chat.id, f"✅ Рассылка завершена!\n📨 Отправлено: {success}\n❌ Не доставлено: {fail}")
 
 
 @bot.message_handler(commands=["dbfree"])
 def cmd_dbfree(message):
     _drop_input(message)
     if not is_admin(message.from_user.id):
-        safe_send(message.chat.id, "⛔️ Доступно только мастеру.")
+        send_screen(message.chat.id, "⛔️ Доступно только мастеру.")
         return
     rows = q_all("""
         SELECT s.id, s.date, s.time, s.client_id, s.client_name, sv.name AS service_name
@@ -1829,24 +2299,24 @@ def cmd_dbfree(message):
         LIMIT 60
     """)
     if not rows:
-        safe_send(message.chat.id, "📭 В базе нет ни одной занятой записи. Всё чисто.")
+        send_screen(message.chat.id, "📭 В базе нет ни одной занятой записи. Всё чисто.")
         return
     lines = [f"📋 Занято слотов: <b>{len(rows)}</b> (показаны первые 60)\n"]
     for row in rows:
         who = row["client_name"] or row["client_id"] or "—"
         lines.append(f"• {fmt_date_short(row['date'])} {row['time']} — {esc(who)} · {esc(row['service_name'] or 'услуга')}")
     lines.append("\nЧтобы освободить ВСЕ эти слоты, отправь: /dbfree да")
-    safe_send(message.chat.id, "\n".join(lines))
+    send_screen(message.chat.id, "\n".join(lines))
 
 
 @bot.message_handler(commands=["dbfree_yes"])
 def cmd_dbfree_yes(message):
     _drop_input(message)
     if not is_admin(message.from_user.id):
-        safe_send(message.chat.id, "⛔️ Доступно только мастеру.")
+        send_screen(message.chat.id, "⛔️ Доступно только мастеру.")
         return
     rowcount = q_exec("UPDATE slots SET is_booked = 0, client_id = NULL, client_name = NULL WHERE is_booked = 1")
-    safe_send(message.chat.id, f"✅ Освобождено слотов: {rowcount}. Теперь все времена свободны.")
+    send_screen(message.chat.id, f"✅ Освобождено слотов: {rowcount}. Теперь все времена свободны.")
 
 
 def send_portfolio_to(chat_id: int, user_id: int) -> None:
@@ -1884,7 +2354,7 @@ def show_portfolio(message):
 def cmd_add_photo(message):
     _drop_input(message)
     if not is_admin(message.from_user.id):
-        safe_send(message.chat.id, "⛔️ Добавлять фото может только мастер.")
+        send_screen(message.chat.id, "⛔️ Добавлять фото может только мастер.")
         return
     msg = bot.send_message(message.chat.id, "📸 Отправь фото, которое хочешь добавить в портфолио. Можно с подписью.")
     bot.register_next_step_handler(msg, save_portfolio_photo)
@@ -1894,11 +2364,11 @@ def cmd_add_photo(message):
 def cmd_del_photo(message):
     _drop_input(message)
     if not is_admin(message.from_user.id):
-        safe_send(message.chat.id, "🌷 Фото удалено.")
+        send_screen(message.chat.id, "🌷 Фото удалено.")
         return
     rows = q_all("SELECT id, file_id, caption FROM portfolio WHERE master_id=%s", (message.from_user.id,))
     if not rows:
-        safe_send(message.chat.id, "📭 В портфолио пока нет фото для удаления.", main_menu(message.from_user.id))
+        send_screen(message.chat.id, "📭 В портфолио пока нет фото для удаления.", main_menu(message.from_user.id))
         return
     chunk_size = 9
     chunks = [rows[i:i + chunk_size] for i in range(0, len(rows), chunk_size)]
@@ -1911,7 +2381,7 @@ def send_portfolio_chunk(chat_id, chunk, chunk_index, total_chunks):
     if chunk_index + 1 < total_chunks:
         kb = types.InlineKeyboardMarkup()
         kb.add(types.InlineKeyboardButton("➡️ Дальше", callback_data=f"port:{chunk_index + 1}"))
-        safe_send(chat_id, "📁 Ещё фото:", reply_markup=kb)
+        send_screen(chat_id, "📁 Ещё фото:", reply_markup=kb)
 
 
 def send_del_portfolio_chunk(chat_id, chunk, chunk_index, total_chunks):
@@ -1931,18 +2401,18 @@ def send_del_portfolio_chunk(chat_id, chunk, chunk_index, total_chunks):
         kb.add(types.InlineKeyboardButton("◀️ Назад", callback_data=f"delport_nav:{chunk_index - 1}"))
     if chunk_index + 1 < total_chunks:
         kb.add(types.InlineKeyboardButton("Вперёд ➡️", callback_data=f"delport_nav:{chunk_index + 1}"))
-    safe_send(chat_id, "📁 Нажми на кнопку под фото, которое хочешь удалить.", reply_markup=kb)
+    send_screen(chat_id, "📁 Нажми на кнопку под фото, которое хочешь удалить.", reply_markup=kb)
 
 
 def save_portfolio_photo(message):
     if not message.photo:
-        safe_send(message.chat.id, "❌ Пожалуйста, отправь фото.", main_menu(message.from_user.id))
+        send_screen(message.chat.id, "❌ Пожалуйста, отправь фото.", main_menu(message.from_user.id))
         return
     file_id = message.photo[-1].file_id
     caption = message.caption or ""
     q_exec("INSERT INTO portfolio (master_id, file_id, caption) VALUES (%s, %s, %s)",
            (message.from_user.id, file_id, caption))
-    safe_send(message.chat.id, "✅ Фото добавлено в портфолио!", main_menu(message.from_user.id))
+    send_screen(message.chat.id, "✅ Фото добавлено в портфолио!", main_menu(message.from_user.id))
 
 
 # ==========================================================
@@ -1951,13 +2421,17 @@ def save_portfolio_photo(message):
 
 @bot.callback_query_handler(func=lambda call: True)
 def on_callback(call):
-    try:
-        bot.answer_callback_query(call.id)
-    except Exception:
-        pass
-
     data = call.data or ""
+    if not data.startswith("busy:"):
+        try:
+            bot.answer_callback_query(call.id)
+        except Exception:
+            pass
+
     user_id = call.from_user.id
+    _chat = getattr(call.message, "chat", None)
+    if _chat is not None:
+        _drop_question_prompt(_chat.id)
 
     try:
         if data == "start:book":
@@ -1977,6 +2451,23 @@ def on_callback(call):
         elif data == "my:list":
             _drop_question_prompt(call.message.chat.id)
             show_my_bookings(call.message.chat.id, user_id, call=call)
+        elif data.startswith("mvday:"):
+            _, old_id, sid, date_iso = data.split(":", 3)
+            show_times(call, int(sid), date_iso, move_id=int(old_id))
+        elif data.startswith("mvslot:"):
+            _, old_id, new_id = data.split(":", 2)
+            do_move(call, int(old_id), int(new_id))
+        elif data.startswith("mvback:"):
+            show_my_bookings(call.message.chat.id, user_id, call=call)
+        elif data.startswith("mvd:"):
+            _, old_id, sid, offset = data.split(":", 3)
+            show_dates(call, int(sid), int(offset), move_id=int(old_id))
+        elif data.startswith("cf:"):
+            confirm_visit(call, int(data.split(":")[1]))
+        elif data.startswith("cc:"):
+            cancel_visit(call, int(data.split(":")[1]))
+        elif data.startswith("mv:"):
+            start_move(call, int(data.split(":")[1]))
         elif data.startswith("svc:"):
             show_dates(call, int(data.split(":")[1]))
         elif data.startswith("dts:"):
@@ -1985,6 +2476,8 @@ def on_callback(call):
         elif data.startswith("day:"):
             _, sid, date_iso = data.split(":", 2)
             show_times(call, int(sid), date_iso)
+        elif data.startswith("busy:"):
+            bot.answer_callback_query(call.id, "Это время уже занято — выбери другое")
         elif data.startswith("slot:"):
             start_confirm(call, int(data.split(":")[1]))
         elif data.startswith("skip:"):
@@ -1992,39 +2485,59 @@ def on_callback(call):
             slot = get_slot(slot_id)
             if not slot or slot["is_booked"]:
                 clear_state(user_id)
-                safe_edit(call, "😔 Это время уже заняли. Нажми «📅 Записаться».")
+                safe_edit(call, "Это время уже заняли. Нажми «📅 Записаться».")
                 return
             set_state(user_id, "await_confirm", slot_id=slot_id, comment="-")
             name = get_client_name(user_id) or "Клиент"
             safe_edit(call, confirm_text(slot, name, "-"), confirm_kb(slot_id))
         elif data.startswith("conf:"):
             do_book(call, int(data.split(":")[1]))
+        elif data.startswith("bname:"):
+            target = get_slot(int(data.split(":", 1)[1]))
+            if not target:
+                safe_edit(call, "Запись не найдена. Начни заново: «📅 Записаться».",
+                          main_menu(user_id))
+                return
+            set_state(user_id, "await_name", slot_id=target["id"])
+            kb = types.InlineKeyboardMarkup()
+            kb.row(
+                types.InlineKeyboardButton(
+                    "◀️ Назад",
+                    callback_data=f"day:{target['service_id']}:{target['date']}"),
+                types.InlineKeyboardButton("🏠 В меню", callback_data="back_to_main"),
+            )
+            safe_edit(
+                call,
+                "Шаг 4 из 5\n\n<b>Как тебя зовут?</b>\n"
+                "Напиши имя — сохраню его для следующих записей.\n──────────────",
+                kb,
+            )
         elif data.startswith("chg:"):
             slot = get_slot(int(data.split(":")[1]))
             if not slot:
-                safe_edit(call, "😔 Запись не найдена. Начни заново: «📅 Записаться».")
+                safe_edit(call, "Запись не найдена. Начни заново: «📅 Записаться».")
                 return
             clear_state(user_id)
             show_times(call, slot["service_id"], slot["date"])
         elif data == "back:services":
             kb = services_kb("svc")
             if not kb.keyboard:
-                safe_edit(call, "😔 Пока нет доступных услуг.", main_menu(user_id))
+                safe_edit(call, "Пока нет доступных услуг.", main_menu(user_id))
                 return
             kb.row(types.InlineKeyboardButton("◀️ В меню", callback_data="back_to_main"))
-            safe_edit(call, "Шаг 1 из 4\n\n<b>Выбери услугу</b>\nПокажу свободное время и цену.", kb)
+            safe_edit(call, "Шаг 1 из 5\n\n💅 <b>Выбери услугу</b>\nПокажу свободное время и цену.", kb)
         elif data.startswith("cal:"):
             slot_id = int(data.split(":")[1])
             slot = get_slot(slot_id)
             if not slot:
-                safe_edit(call, "😔 Запись не найдена.")
+                safe_edit(call, "Запись не найдена.")
                 return
             calendar_url = calendar_link(slot)
             bot.answer_callback_query(call.id, "📅 Открываю календарь...")
             kb = types.InlineKeyboardMarkup()
             kb.add(types.InlineKeyboardButton("📅 Добавить в календарь", url=calendar_url))
-            safe_send(
-                call.message.chat.id,
+            safe_edit(
+                call,
                 "📅 <b>Добавь запись в календарь</b>\n\nНажми на кнопку ниже.",
                 reply_markup=kb,
             )
@@ -2078,7 +2591,7 @@ def on_callback(call):
             kb.add(types.InlineKeyboardButton("🏠 В меню", callback_data="back_to_main"))
             safe_edit(
                 call,
-                "🚫 <b>Запись не подтверждена</b>\n\nВсё в порядке — можно выбрать другое время.",
+                "❌ <b>Запись не подтверждена</b>\n\nВсё в порядке — можно выбрать другое время.",
                 kb,
             )
         elif data.startswith("cxl:"):
@@ -2100,12 +2613,12 @@ def on_callback(call):
             send_portfolio_chunk(call.message.chat.id, chunks[chunk_index], chunk_index, len(chunks))
             bot.answer_callback_query(call.id, "📁 Загружаю следующее...")
         else:
-            safe_edit(call, "🤔 Не понял кнопку. Открой меню командой /start")
+            safe_edit(call, "Не понял кнопку. Открой меню командой /start")
 
     except Exception as exc:
         logger.exception("Ошибка в callback '%s': %s", data, exc)
         alert_admin_error(f"Кнопка: {data[:40]}", exc)
-        safe_send(user_id, "⚠️ Что-то пошло не так. Попробуй ещё раз или напиши /start")
+        send_screen(user_id, "⚠️ Что-то пошло не так. Попробуй ещё раз или напиши /start")
 
 
 def save_master_reply(message):
@@ -2116,12 +2629,12 @@ def save_master_reply(message):
     client_id = state["data"]["client_id"]
     answer = message.text.strip()
     if len(answer) < 2:
-        safe_send(message.chat.id, "Ответ слишком короткий.")
+        send_screen(message.chat.id, "Ответ слишком короткий.")
         return
     _safe_delete(message.chat.id, getattr(message, "message_id", None))
     q_exec("UPDATE questions SET answer_text=%s, is_answered=1 WHERE id=%s", (answer, q_id))
     clear_state(message.from_user.id)
-    safe_send(message.chat.id, "✅ Ответ сохранён! Он отправлен клиенту.")
+    send_screen(message.chat.id, "✅ Ответ сохранён! Он отправлен клиенту.")
     try:
         q = q_one("SELECT question_text, confirmation_message_id FROM questions WHERE id=%s", (q_id,))
         if q:
@@ -2133,8 +2646,8 @@ def save_master_reply(message):
                 confirmation_id = q.get("confirmation_message_id")
                 if confirmation_id:
                     _safe_delete(client_id, confirmation_id)
-                    if _message_id(_screens.get(client_id)) == _message_id(confirmation_id):
-                        _screens.pop(client_id, None)
+                    if _message_id(_screen_id(client_id)) == _message_id(confirmation_id):
+                        _screen_clear(client_id)
     except Exception as e:
         logger.error(f"Не удалось отправить ответ клиенту: {e}")
 
@@ -2161,16 +2674,18 @@ def confirm_text_with_comment(slot, client_name: str, comment: str) -> str:
     return confirm_text(slot, client_name, comment)
 
 
-def show_dates(call, service_id: int, offset: int = 0) -> None:
+def show_dates(call, service_id: int, offset: int = 0, move_id=None) -> None:
     service = get_service(service_id)
     if not service:
-        safe_edit(call, "😔 Услуга не найдена. Начни запись заново: «📅 Записаться».")
+        safe_edit(call, "Услуга не найдена. Начни запись заново: «📅 Записаться».")
         return
     dates = free_dates(service_id)
     if not dates:
         kb = types.InlineKeyboardMarkup()
-        kb.add(types.InlineKeyboardButton("◀️ К услугам", callback_data="back:services"))
-        safe_edit(call, f"😔 На услугу <b>{esc(service['name'])}</b> пока нет свободного времени.", kb)
+        back = f"mvback:{move_id}" if move_id else "back:services"
+        label = "◀️ К записи" if move_id else "◀️ Назад"
+        kb.add(types.InlineKeyboardButton(label, callback_data=back))
+        safe_edit(call, f"На услугу <b>{esc(service['name'])}</b> пока нет свободного времени.", kb)
         return
 
     try:
@@ -2185,7 +2700,8 @@ def show_dates(call, service_id: int, offset: int = 0) -> None:
     buttons = [
         types.InlineKeyboardButton(
             text=date_button_label(row["date"], row["cnt"]),
-            callback_data=f"day:{service_id}:{row['date']}",
+            callback_data=(f"mvday:{move_id}:{service_id}:{row['date']}" if move_id
+                           else f"day:{service_id}:{row['date']}"),
         )
         for row in page
     ]
@@ -2194,17 +2710,24 @@ def show_dates(call, service_id: int, offset: int = 0) -> None:
         kb.row(*buttons[i:i + 2])
 
     nav = []
+    def _nav_cb(value: int) -> str:
+        return f"mvd:{move_id}:{service_id}:{value}" if move_id else f"dts:{service_id}:{value}"
+
     if offset > 0:
-        nav.append(types.InlineKeyboardButton("‹ Раньше", callback_data=f"dts:{service_id}:{max(0, offset - page_size)}"))
+        nav.append(types.InlineKeyboardButton("‹ Раньше", callback_data=_nav_cb(max(0, offset - page_size))))
     if offset + page_size < len(dates):
-        nav.append(types.InlineKeyboardButton("Позже ›", callback_data=f"dts:{service_id}:{offset + page_size}"))
+        nav.append(types.InlineKeyboardButton("Позже ›", callback_data=_nav_cb(offset + page_size)))
     if nav:
         kb.row(*nav)
-    kb.row(types.InlineKeyboardButton("◀️ К услугам", callback_data="back:services"))
+    if move_id:
+        kb.row(types.InlineKeyboardButton("◀️ К записи", callback_data=f"mvback:{move_id}"))
+    else:
+        kb.row(types.InlineKeyboardButton("◀️ Назад", callback_data="back:services"))
 
+    head = ("🕒 <b>Перенос записи</b>\n\n" if move_id else "Шаг 2 из 5\n\n")
     safe_edit(
         call,
-        (f"Шаг 2 из 4\n\n<b>{esc(service['name'])}</b> · {fmt_price(service['price'])}\n"
+        (f"{head}<b>{esc(service['name'])}</b> · {fmt_price(service['price'])}\n"
          f"{service['duration']} мин\n\n"
          "Выбери день — покажу свободное время.\n"
          "Цифра на кнопке — число окон."),
@@ -2212,34 +2735,53 @@ def show_dates(call, service_id: int, offset: int = 0) -> None:
     )
 
 
-def show_times(call, service_id: int, date_iso: str) -> None:
+def show_times(call, service_id: int, date_iso: str, move_id=None, note=None) -> None:
     service = get_service(service_id)
     slots = free_slots_on_date(service_id, date_iso)
     if not service:
-        safe_edit(call, "😔 Услуга не найдена. Начни запись заново: «📅 Записаться».")
+        safe_edit(call, "Услуга не найдена. Начни запись заново: «📅 Записаться».")
         return
+    back_cb = f"mvd:{move_id}:{service_id}:0" if move_id else f"svc:{service_id}"
+    back_label = "◀️ Назад"
     kb = types.InlineKeyboardMarkup()
-    if not slots:
-        kb.add(types.InlineKeyboardButton("◀️ К датам", callback_data=f"svc:{service_id}"))
+
+    free_ids = {row["id"] for row in slots}
+    now = now_local().replace(tzinfo=None)
+    now_min = now.hour * 60 + now.minute
+    is_today = date_iso == today_str()
+    time_buttons = []
+    for row in all_slots_on_date(service_id, date_iso):
+        if is_today and hm_to_min(row["time"]) <= now_min:
+            continue
+        if row["id"] in free_ids:
+            cb = f"mvslot:{move_id}:{row['id']}" if move_id else f"slot:{row['id']}"
+            time_buttons.append(types.InlineKeyboardButton(
+                text=f"🟢 {row['time']}", callback_data=cb))
+        else:
+            time_buttons.append(types.InlineKeyboardButton(
+                text=f"🔴 {row['time']}", callback_data=f"busy:{row['id']}"))
+
+    if not time_buttons:
+        kb.add(types.InlineKeyboardButton(back_label, callback_data=back_cb))
         safe_edit(
             call,
-            f"😔 На {fmt_date(date_iso)} свободного времени уже нет.\n\nВыбери другой день — я рядом.",
+            f"На {fmt_date(date_iso)} свободного времени уже нет.\n\nВыбери другой день — я рядом.",
             kb,
         )
         return
 
-    time_buttons = [
-        types.InlineKeyboardButton(text=row["time"], callback_data=f"slot:{row['id']}")
-        for row in slots
-    ]
     for i in range(0, len(time_buttons), 3):
         kb.row(*time_buttons[i:i + 3])
-    kb.row(types.InlineKeyboardButton("◀️ К датам", callback_data=f"svc:{service_id}"))
+    kb.row(types.InlineKeyboardButton(back_label, callback_data=back_cb))
+    head = ("🕒 <b>Перенос записи</b>\n\n" if move_id else "Шаг 3 из 5\n\n")
+    if note:
+        head = f"{note}\n\n{head}"
+    legend = "\n\n🟢 свободно · 🔴 занято" if len(free_ids) < len(time_buttons) else ""
     safe_edit(
         call,
-        (f"Шаг 3 из 4\n\n<b>{esc(service['name'])}</b> · {fmt_price(service['price'])}\n"
+        (f"{head}<b>{esc(service['name'])}</b> · {fmt_price(service['price'])}\n"
          f"📅 {fmt_date(date_iso)}\n\n"
-         "Выбери удобное время:"),
+         f"Выбери удобное время:{legend}"),
         kb,
     )
 
@@ -2248,8 +2790,8 @@ def confirm_kb(slot_id: int) -> types.InlineKeyboardMarkup:
     kb = types.InlineKeyboardMarkup()
     kb.add(types.InlineKeyboardButton("✅ Подтвердить", callback_data=f"conf:{slot_id}"))
     kb.row(
-        types.InlineKeyboardButton("✏️ Изменить", callback_data=f"chg:{slot_id}"),
-        types.InlineKeyboardButton("🚫 Отмена", callback_data="abort"),
+        types.InlineKeyboardButton("◀️ Назад", callback_data=f"chg:{slot_id}"),
+        types.InlineKeyboardButton("❌ Отмена", callback_data="abort"),
     )
     return kb
 
@@ -2257,27 +2799,134 @@ def confirm_kb(slot_id: int) -> types.InlineKeyboardMarkup:
 def start_confirm(call, slot_id: int) -> None:
     slot = get_slot(slot_id)
     if not slot or slot["is_booked"]:
-        safe_edit(call, "😔 Это время только что заняли. Выбери другое.")
+        safe_edit(call, "Это время только что заняли. Выбери другое.")
         return
     user_id = call.from_user.id
     name = get_client_name(user_id)
     if not name:
         set_state(user_id, "await_name", slot_id=slot_id)
+        kb = types.InlineKeyboardMarkup()
+        kb.row(
+            types.InlineKeyboardButton("◀️ Назад", callback_data=f"day:{slot['service_id']}:{slot['date']}"),
+            types.InlineKeyboardButton("🏠 В меню", callback_data="back_to_main"),
+        )
         safe_edit(
             call,
-            "Шаг 4 из 4\n\n<b>Как тебя зовут?</b>\n"
-            "Напиши имя — сохраню его для следующих записей.",
+            "Шаг 4 из 5\n\n<b>Как тебя зовут?</b>\n"
+            "Напиши имя — сохраню его для следующих записей.\n──────────────",
+            kb,
         )
         return
     set_state(user_id, "await_comment", slot_id=slot_id)
     kb = types.InlineKeyboardMarkup()
     kb.add(types.InlineKeyboardButton("➡️ Пропустить", callback_data=f"skip:{slot_id}"))
+    kb.row(
+        types.InlineKeyboardButton("◀️ Назад", callback_data=f"bname:{slot_id}"),
+        types.InlineKeyboardButton("🏠 В меню", callback_data="back_to_main"),
+    )
     safe_edit(
         call,
-        "Шаг 4 из 4\n\n<b>Пожелания к записи</b>\n"
-        "Напиши, что важно учесть, или пропусти этот шаг.",
+        "Шаг 5 из 5\n\n💬 <b>Пожелания к записи</b>\n"
+        "Напиши, что важно учесть.\n──────────────",
         reply_markup=kb,
     )
+
+
+def _move_kb(slot) -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup()
+    kb.add(types.InlineKeyboardButton(
+        "🕒 Выбрать другое время",
+        callback_data=f"mvd:{slot['id']}:{slot['service_id']}:0",
+    ))
+    kb.add(types.InlineKeyboardButton("🏠 В меню", callback_data="back_to_main"))
+    return kb
+
+
+def start_move(call, slot_id: int) -> None:
+    user_id = call.from_user.id
+    slot = get_slot(slot_id)
+    if not slot or not slot["is_booked"] or slot["client_id"] != user_id:
+        safe_edit(call, "Эта запись уже неактивна.", main_menu(user_id))
+        return
+    if not can_move(slot):
+        safe_edit(
+            call,
+            "⏳ <b>Перенос недоступен</b>\n\n"
+            "До записи меньше 2 часов. Напиши мастеру — подберём время вручную.",
+            main_menu(user_id),
+        )
+        return
+    clear_state(user_id)
+    show_dates(call, slot["service_id"], 0, move_id=slot_id)
+
+
+def do_move(call, old_slot_id: int, new_slot_id: int) -> None:
+    user_id = call.from_user.id
+    old_slot = get_slot(old_slot_id)
+    if not old_slot or not old_slot["is_booked"] or old_slot["client_id"] != user_id:
+        safe_edit(call, "Эта запись уже неактивна.", main_menu(user_id))
+        return
+    if not can_move(old_slot):
+        safe_edit(call, "⏳ <b>Перенос недоступен</b>\n\nДо записи меньше 2 часов.",
+                  main_menu(user_id))
+        return
+    new_slot = get_slot(new_slot_id)
+    if not new_slot:
+        show_times(call, old_slot["service_id"], old_slot["date"], move_id=old_slot_id,
+                   note="Это время уже недоступно — вот актуальные окна:")
+        return
+    if new_slot["is_booked"]:
+        show_times(call, old_slot["service_id"], new_slot["date"], move_id=old_slot_id,
+                   note="Это время только что заняли — вот актуальные окна:")
+        return
+    if not can_move(new_slot):
+        safe_edit(call, "⏳ <b>Слишком поздно</b>\n\nДо выбранного времени меньше 2 часов.",
+                  _move_kb(old_slot))
+        return
+
+    result = move_booking(old_slot_id, new_slot_id, user_id)
+    if result is None:
+        safe_edit(call, "⚠️ Не удалось перенести запись. Попробуй ещё раз.", _move_kb(old_slot))
+        return
+    if result == "busy":
+        show_times(call, old_slot["service_id"], new_slot["date"], move_id=old_slot_id,
+                   note="Это время только что заняли — вот актуальные окна:")
+        return
+
+    new_slot = get_slot(new_slot_id) or new_slot
+    booking_code = f"AB-{int(new_slot_id):04d}"
+
+    q_exec("DELETE FROM reminders WHERE slot_id = %s", (old_slot_id,))
+    try:
+        schedule_slot_reminders(new_slot_id, user_id, new_slot["service_name"],
+                                new_slot["date"], new_slot["time"])
+    except Exception as exc:
+        logger.warning("Напоминание после переноса: %s", exc)
+
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    kb.row(
+        types.InlineKeyboardButton("📋 Мои записи", callback_data="my:list"),
+        types.InlineKeyboardButton("📅 В календарь", url=calendar_link(new_slot)),
+    )
+    kb.add(types.InlineKeyboardButton("🏠 В меню", callback_data="back_to_main"))
+    safe_edit(
+        call,
+        "🕒 <b>Запись перенесена</b>\n\n"
+        f"💅 {esc(new_slot['service_name'] or 'услуга')}\n"
+        f"Было: {fmt_date(old_slot['date'])} · {esc(old_slot['time'])}\n"
+        f"Стало: <b>{fmt_date(new_slot['date'])} · {esc(new_slot['time'])}</b>\n"
+        f"🔖 Новый код: <code>{booking_code}</code>",
+        kb,
+    )
+    notify_admin(
+        "🕒 <b>ПЕРЕНОС ЗАПИСИ</b>\n\n"
+        f"👤 {esc(old_slot['client_name'] or call.from_user.first_name)} "
+        f"(id {user_id})\n"
+        f"💅 {esc(new_slot['service_name'] or 'услуга')}\n"
+        f"Было: {fmt_date(old_slot['date'])} в {esc(old_slot['time'])}\n"
+        f"Стало: {fmt_date(new_slot['date'])} в {esc(new_slot['time'])}"
+    )
+    logger.info("Перенос: slot=%s -> %s user=%s", old_slot_id, new_slot_id, user_id)
 
 
 _confirm_locks = {}
@@ -2309,14 +2958,14 @@ def do_book(call, slot_id: int) -> None:
         name = get_client_name(user_id) or (call.from_user.first_name or "Клиент")
         slot = get_slot(slot_id)
         if not slot:
-            safe_edit(call, "😔 Слот не найден. Попробуй записаться заново.")
+            safe_edit(call, "Слот не найден. Попробуй записаться заново.")
             return
         book_result = book_slot(slot_id, user_id, name)
         if book_result is None:
             safe_edit(call, "⚠️ Техническая ошибка при записи. Попробуй ещё раз через минуту.")
             return
         if book_result is False:
-            safe_edit(call, "😔 Это время занял другой клиент. Выбери другое: " + BTN_BOOK)
+            safe_edit(call, "Это время занял другой клиент. Выбери другое: " + BTN_BOOK)
             return
 
         booking_code = f"AB-{int(slot_id):04d}"
@@ -2325,15 +2974,22 @@ def do_book(call, slot_id: int) -> None:
             types.InlineKeyboardButton("📋 Мои записи", callback_data="my:list"),
             types.InlineKeyboardButton("📅 В календарь", url=calendar_link(slot)),
         )
+        if can_move(slot):
+            kb_success.add(types.InlineKeyboardButton("🕒 Перенести", callback_data=f"mv:{int(slot_id)}"))
         kb_success.add(types.InlineKeyboardButton("🏠 В меню", callback_data="back_to_main"))
         text_success = (
-            "✅ <b>Готово! Ты записан(а)</b>\n\n"
-            f"💅 <b>{esc(slot['service_name'] or 'услуга')}</b>\n"
-            f"📅 {fmt_date(slot['date'])} · {esc(slot['time'])}\n"
+            f"🥳 <b>Запись успешно оформлена!</b>\n\n"
+            "Мы забронировали для вас окошко. Ждем вас в нашей студии.\n"
+            "Накануне пришлем напоминание.\n\n"
+            f"💅 <b>{esc(slot['service_name'] or 'услуга')}</b> · "
+            f"{fmt_date(slot['date'])} · {esc(slot['time'])}\n"
             f"💰 {fmt_price(slot['price'])}\n"
-            f"🔖 Код записи: <code>{booking_code}</code>\n\n"
-            "Ждём тебя! Если планы изменятся — открой «Мои записи»."
+            f"🎟 Код вашей записи: <code>{booking_code}</code>"
         )
+        try:
+            bot.send_chat_action(call.message.chat.id, "upload_photo")
+        except Exception:
+            pass
         banner = None
         try:
             banner = render_success_banner(
@@ -2351,7 +3007,10 @@ def do_book(call, slot_id: int) -> None:
             sent = send_banner(
                 call.message.chat.id,
                 banner,
-                f"📍 {esc(STUDIO_ADDRESS)} · {esc(STUDIO_HOURS)}",
+                (f"🥳 <b>Запись успешно оформлена!</b>\n\n"
+                 "Мы забронировали для вас окошко. Ждем вас в нашей студии.\n"
+                 "Накануне пришлем напоминание.\n\n"
+                 f"🎟 Код вашей записи: <code>{booking_code}</code>"),
                 kb_success,
             )
         if sent:
@@ -2363,13 +3022,10 @@ def do_book(call, slot_id: int) -> None:
             safe_edit(call, text_success, kb_success)
         _delete_user_inputs(call.message.chat.id)
 
-        booking_time = datetime.strptime(f"{slot['date']} {slot['time']}", "%Y-%m-%d %H:%M")
-        remind_time = booking_time - timedelta(hours=1)
-        remind_time_str = remind_time.strftime("%Y-%m-%d %H:%M")
-
-        if remind_time > now_local().replace(tzinfo=None):
-            q_exec("INSERT INTO reminders (user_id, text, remind_time, slot_id) VALUES (%s, %s, %s, %s)",
-                   (user_id, f"У вас запись на {esc(slot['service_name'])} к {esc(MASTER_NAME)}", remind_time_str, slot_id))
+        try:
+            schedule_slot_reminders(slot_id, user_id, slot["service_name"], slot["date"], slot["time"])
+        except Exception as exc:
+            logger.warning("Напоминание для слота %s: %s", slot_id, exc)
 
         username = f"@{call.from_user.username}" if call.from_user.username else "—"
         admin_text = ("🔔 <b>НОВАЯ ЗАПИСЬ</b>\n\n"
@@ -2403,7 +3059,7 @@ def do_unbook(call, slot_id: int) -> None:
     user_id = call.from_user.id
     slot = get_slot(slot_id)
     if not slot or not slot["is_booked"] or slot["client_id"] != user_id:
-        safe_edit(call, "🤔 Эта запись уже неактивна.")
+        safe_edit(call, "Эта запись уже неактивна.")
         return
     if not unbook_slot(slot_id, user_id):
         safe_edit(call, "⚠️ Не удалось отменить запись.")
@@ -2499,32 +3155,18 @@ def handle_admin_callback(call, data: str) -> None:
                 lines.append(f"\n<b>🗓 {fmt_date(current_date)}</b>")
             lines.append(f"  🕒 {esc(row['time'])} — {esc(row['client_name'] or '—')} · "
                          f"{esc(row['service_name'] or 'услуга')} · {fmt_price(row['price'])}")
-        safe_send(call.message.chat.id, "\n".join(lines))
-        safe_send(call.message.chat.id, "📅 <b>Записи</b>", admin_bookings_kb())
+        safe_edit(call, "\n".join(lines), admin_bookings_kb())
 
     elif data == "adm:clients":
         clear_state(user_id)
-        rows = q_all("""
-            SELECT c.user_id, c.name, c.username, c.notes, c.is_blacklisted,
-                   MAX(s.date) AS last_date
-            FROM clients c
-            LEFT JOIN slots s ON s.client_id = c.user_id AND s.is_booked = 1
-            GROUP BY c.user_id, c.name, c.username, c.notes, c.is_blacklisted
-            ORDER BY MAX(s.date) DESC NULLS LAST, c.name NULLS LAST, c.user_id
-            LIMIT 30
-        """)
-        total_row = q_one("SELECT COUNT(*) AS n FROM clients")
-        total = int(total_row["n"]) if total_row else 0
-        if not rows:
-            safe_edit(call, "👥 <b>Клиенты</b>\n\nПока никого нет — клиенты появятся после первой записи.",
-                      admin_menu_kb())
-            return
-        text = ("👥 <b>Клиенты</b>\n\n"
-                "Выбери клиента, чтобы открыть карточку и заметку.")
-        if total > len(rows):
-            text += (f"\n\nПоказаны {len(rows)} из {total}. "
-                     "Если нужного нет — «🔎 Найти по имени».")
-        safe_edit(call, text, clients_list_kb(rows))
+        show_clients_page(call, 0)
+
+    elif data.startswith("clp:"):
+        try:
+            offset = int(data.split(":", 1)[1])
+        except (ValueError, IndexError):
+            offset = 0
+        show_clients_page(call, offset)
 
     elif data == "adm:clients_find":
         set_state(user_id, "client_search")
@@ -2558,10 +3200,10 @@ def handle_admin_callback(call, data: str) -> None:
         try:
             client_id = int(data.split(":", 1)[1])
         except (ValueError, IndexError):
-            safe_edit(call, "🤔 Клиент не найден.", admin_menu_kb())
+            safe_edit(call, "Клиент не найден.", admin_menu_kb())
             return
         if not get_client(client_id):
-            safe_edit(call, "🤔 Клиент не найден.", admin_menu_kb())
+            safe_edit(call, "Клиент не найден.", admin_menu_kb())
             return
         set_client_blacklist(client_id, True)
         clear_state(user_id)
@@ -2571,10 +3213,10 @@ def handle_admin_callback(call, data: str) -> None:
         try:
             client_id = int(data.split(":", 1)[1])
         except (ValueError, IndexError):
-            safe_edit(call, "🤔 Клиент не найден.", admin_menu_kb())
+            safe_edit(call, "Клиент не найден.", admin_menu_kb())
             return
         if not get_client(client_id):
-            safe_edit(call, "🤔 Клиент не найден.", admin_menu_kb())
+            safe_edit(call, "Клиент не найден.", admin_menu_kb())
             return
         set_client_blacklist(client_id, False)
         clear_state(user_id)
@@ -2584,14 +3226,13 @@ def handle_admin_callback(call, data: str) -> None:
         try:
             client_id = int(data.split(":", 1)[1])
         except (ValueError, IndexError):
-            safe_edit(call, "🤔 Клиент не найден.", admin_menu_kb())
+            safe_edit(call, "Клиент не найден.", admin_menu_kb())
             return
         client = get_client(client_id)
         if not client:
-            safe_edit(call, "🤔 Клиент не найден.", admin_menu_kb())
+            safe_edit(call, "Клиент не найден.", admin_menu_kb())
             return
         name = (client["name"] or "").strip() or "Клиент"
-        set_state(user_id, "client_note", client_id=client_id)
         kb = types.InlineKeyboardMarkup()
         kb.add(types.InlineKeyboardButton("◀️ К карточке", callback_data=f"cl:{client_id}"))
         prompt = safe_send(call.message.chat.id,
@@ -2600,6 +3241,31 @@ def handle_admin_callback(call, data: str) -> None:
                            "Напиши текст заметки одним сообщением. Чтобы удалить заметку — отправь «-».\n"
                            "Отмена — /cancel",
                            kb)
+        set_state(user_id, "client_note", client_id=client_id,
+                  prompt_id=getattr(prompt, "message_id", None))
+        if prompt:
+            _remember_screen(call.message.chat.id, prompt)
+
+    elif data.startswith("clname:"):
+        try:
+            client_id = int(data.split(":", 1)[1])
+        except (ValueError, IndexError):
+            safe_edit(call, "Клиент не найден.", admin_menu_kb())
+            return
+        client = get_client(client_id)
+        if not client:
+            safe_edit(call, "Клиент не найден.", admin_menu_kb())
+            return
+        kb = types.InlineKeyboardMarkup()
+        kb.add(types.InlineKeyboardButton("◀️ К карточке", callback_data=f"cl:{client_id}"))
+        prompt = safe_send(call.message.chat.id,
+                           f"✏️ <b>Имя клиента</b>\n\n"
+                           f"Сейчас: {esc(client_label(client))}\n\n"
+                           "Напиши новое имя одним сообщением.\n"
+                           "Отмена — /cancel",
+                           kb)
+        set_state(user_id, "client_name", client_id=client_id,
+                  prompt_id=getattr(prompt, "message_id", None))
         if prompt:
             _remember_screen(call.message.chat.id, prompt)
 
@@ -2607,7 +3273,7 @@ def handle_admin_callback(call, data: str) -> None:
         try:
             client_id = int(data.split(":", 1)[1])
         except (ValueError, IndexError):
-            safe_edit(call, "🤔 Клиент не найден.", admin_menu_kb())
+            safe_edit(call, "Клиент не найден.", admin_menu_kb())
             return
         clear_state(user_id)
         show_client_card(call, client_id)
@@ -2807,7 +3473,15 @@ def on_text(message):
     state = get_state(user_id)
 
     if not state:
-        safe_send(message.chat.id, "🤖 Выбери действие в меню 👇", main_menu(user_id))
+        _kb_ask = types.InlineKeyboardMarkup()
+        _kb_ask.add(types.InlineKeyboardButton(
+            "💬 Задать вопрос мастеру", callback_data="faq_start"))
+        send_screen(
+            message.chat.id,
+            "Я всего лишь бот и пока не умею отвечать на сообщения текстом.\n"
+            "Но вы можете нажать кнопку ниже, чтобы задать вопрос мастеру 🤍",
+            _kb_ask,
+        )
         return
 
     step = state["step"]
@@ -2829,15 +3503,19 @@ def on_text(message):
             clear_state(user_id)
             slot = get_slot(int(data.get("slot_id", 0)))
             if not slot or slot["is_booked"]:
-                safe_send(message.chat.id, "😔 Это время уже заняли.", main_menu(user_id))
+                send_screen(message.chat.id, "Это время уже заняли.", main_menu(user_id))
                 return
             set_state(user_id, "await_comment", slot_id=data["slot_id"])
             kb = types.InlineKeyboardMarkup()
             kb.add(types.InlineKeyboardButton("➡️ Пропустить", callback_data=f"skip:{data['slot_id']}"))
+            kb.row(
+                types.InlineKeyboardButton("◀️ Назад", callback_data=f"bname:{data['slot_id']}"),
+                types.InlineKeyboardButton("🏠 В меню", callback_data="back_to_main"),
+            )
             send_screen(
                 message.chat.id,
-                "Шаг 4 из 4\n\n<b>Пожелания к записи</b>\n"
-                "Напиши, что важно учесть, или пропусти этот шаг.",
+                "Шаг 5 из 5\n\n💬 <b>Пожелания к записи</b>\n"
+                "Напиши, что важно учесть.\n──────────────",
                 reply_markup=kb,
             )
             return
@@ -2850,7 +3528,7 @@ def on_text(message):
             slot = get_slot(data["slot_id"])
             if not slot:
                 clear_state(user_id)
-                send_screen(message.chat.id, "😔 Слот не найден. Начни запись заново: /start",
+                send_screen(message.chat.id, "Слот не найден. Начни запись заново: /start",
                             main_menu(user_id))
                 return
             set_state(user_id, "await_confirm", slot_id=data["slot_id"], comment=comment)
@@ -2879,6 +3557,7 @@ def on_text(message):
                 send_screen(message.chat.id, "⚠️ Данные устарели, открой клиента заново.", admin_menu_kb())
                 return
             set_client_note(client_id, "" if text == "-" else text)
+            _drop_prompt(message.chat.id, data.get("prompt_id"))
             _safe_delete(message.chat.id, getattr(message, "message_id", None))
             clear_state(user_id)
             client = get_client(client_id)
@@ -2888,6 +3567,35 @@ def on_text(message):
                             client_card_kb(client_id))
             else:
                 send_screen(message.chat.id, "✅ Заметка сохранена.", admin_menu_kb())
+            return
+
+        if step == "client_name":
+            if not is_admin(user_id):
+                clear_state(user_id)
+                return
+            new_name = (text or "").strip()
+            if len(new_name) < 2:
+                send_screen(message.chat.id, "Имя слишком короткое. Напиши хотя бы 2 символа:")
+                return
+            if len(new_name) > 100:
+                send_screen(message.chat.id, "Слишком длинно (максимум 100 символов). Сократи:")
+                return
+            try:
+                client_id = int(data.get("client_id", 0))
+            except (TypeError, ValueError):
+                clear_state(user_id)
+                send_screen(message.chat.id, "⚠️ Данные устарели, открой клиента заново.", admin_menu_kb())
+                return
+            set_client_name(client_id, new_name)
+            _drop_prompt(message.chat.id, data.get("prompt_id"))
+            _safe_delete(message.chat.id, getattr(message, "message_id", None))
+            clear_state(user_id)
+            client = get_client(client_id)
+            if client:
+                send_screen(message.chat.id, "✅ Имя сохранено.\n\n" + client_card_text(client),
+                            client_card_kb(client_id))
+            else:
+                send_screen(message.chat.id, "✅ Имя сохранено.", admin_menu_kb())
             return
 
         if step == "client_search":
@@ -3085,22 +3793,51 @@ def on_text(message):
             return
 
         clear_state(user_id)
-        safe_send(message.chat.id, "🔄 Диалог сброшен.", main_menu(user_id))
+        send_screen(message.chat.id, "🔄 Диалог сброшен.", main_menu(user_id))
 
     except Exception as exc:
         logger.exception("Ошибка в шаге '%s': %s", step, exc)
         alert_admin_error(f"Шаг: {step}", exc)
         clear_state(user_id)
-        safe_send(message.chat.id, "⚠️ Ошибка обработки. Начни заново: /start", main_menu(user_id))
+        send_screen(message.chat.id, "⚠️ Ошибка обработки. Начни заново: /start", main_menu(user_id))
 
 
 @bot.message_handler(content_types=["photo", "sticker", "voice", "video", "document",
                                     "audio", "location", "contact", "animation"])
 def on_other_content(message):
-    safe_send(message.chat.id, "🤖 Я понимаю только кнопки и текст 👇", main_menu(message.from_user.id))
+    _kb_ask = types.InlineKeyboardMarkup()
+    _kb_ask.add(types.InlineKeyboardButton(
+        "💬 Задать вопрос мастеру", callback_data="faq_start"))
+    send_screen(
+        message.chat.id,
+        "Я всего лишь бот и пока не умею отвечать на сообщения текстом.\n"
+        "Но вы можете нажать кнопку ниже, чтобы задать вопрос мастеру 🤍",
+        _kb_ask,
+    )
 
 
 # ---------- Планировщик ----------
+def schedule_slot_reminders(slot_id: int, user_id: int, service_name: str,
+                           date_iso: str, time_hm: str) -> None:
+    """Напоминание за сутки (с кнопками) и контрольное за 3 часа."""
+    try:
+        moment = datetime.strptime(f"{date_iso} {time_hm}", "%Y-%m-%d %H:%M")
+    except (TypeError, ValueError) as exc:
+        logger.warning("Напоминания для слота %s: %s", slot_id, exc)
+        return
+    text = f"У вас запись на {esc(service_name)} к {esc(MASTER_NAME)}"
+    now = now_local().replace(tzinfo=None)
+    for kind, delta in (("confirm", timedelta(hours=24)), ("nudge", timedelta(hours=3))):
+        when = moment - delta
+        if when <= now:
+            continue
+        q_exec(
+            "INSERT INTO reminders (user_id, text, remind_time, slot_id, kind) "
+            "VALUES (%s, %s, %s, %s, %s)",
+            (user_id, text, when.strftime("%Y-%m-%d %H:%M"), slot_id, kind),
+        )
+
+
 def check_reminders():
     now = now_local().replace(tzinfo=None)
     now_str = now.strftime("%Y-%m-%d %H:%M")
@@ -3108,7 +3845,7 @@ def check_reminders():
     with get_conn() as conn:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             cur.execute("""
-                SELECT id, user_id, text, remind_time, slot_id
+                SELECT id, user_id, text, remind_time, slot_id, kind
                 FROM reminders
                 WHERE is_sent = 0 AND remind_time <= %s
                 ORDER BY remind_time
@@ -3123,42 +3860,85 @@ def check_reminders():
                 except (TypeError, ValueError):
                     cur.execute("UPDATE reminders SET is_sent=1 WHERE id=%s", (r_id,))
                     continue
-                if now >= remind_dt + timedelta(minutes=15):
+                slot_id = row.get("slot_id")
+                slot = get_slot(slot_id) if slot_id else None
+                if slot_id:
+                    if not (slot and slot["is_booked"] and slot["client_id"] == user_id):
+                        cur.execute("UPDATE reminders SET is_sent=1 WHERE id=%s", (r_id,))
+                        continue
+                    try:
+                        visit_at = datetime.strptime(f"{slot['date']} {slot['time']}", "%Y-%m-%d %H:%M")
+                    except (TypeError, ValueError):
+                        visit_at = None
+                    deadline = visit_at or (remind_dt + timedelta(hours=6))
+                else:
+                    deadline = remind_dt + timedelta(minutes=15)
+                if now >= deadline:
+                    logger.warning("Напоминание %s просрочено (%s) — пропущено",
+                                   r_id, deadline.strftime("%Y-%m-%d %H:%M"))
                     cur.execute("UPDATE reminders SET is_sent=1 WHERE id=%s", (r_id,))
                     continue
+
                 try:
                     sent = False
-                    slot_id = row.get("slot_id")
-                    slot = get_slot(slot_id) if slot_id else None
+                    kind = row.get("kind") or "plain"
                     if slot:
+                        when_text = (f"Сегодня в {slot['time']}" if kind == "nudge"
+                                     else f"{fmt_date(slot['date'])} в {slot['time']}")
+                        when_word = "Сегодня" if kind == "nudge" else "Завтра"
+                        svc = slot["service_name"] or "услуга"
                         image = render_reminder_banner(
                             MASTER_NAME or "мастер",
-                            f"Сегодня в {slot['time']}",
-                            [("Услуга", f"{slot['service_name'] or 'услуга'} · {slot['duration'] or 0} мин"),
+                            when_text,
+                            [("Услуга", f"{svc} · {slot['duration'] or 0} мин"),
                              ("Адрес", STUDIO_ADDRESS),
                              ("Код", f"AB-{int(slot_id):04d}")],
-                            "Отменить запись можно в «Моих записях».",
+                            "Подтвердите запись кнопкой ниже.",
                         )
+                        kb = types.InlineKeyboardMarkup()
+                        kb.row(
+                            types.InlineKeyboardButton(
+                                "✅ Приду, всё в силе", callback_data=f"cf:{int(slot_id)}"),
+                            types.InlineKeyboardButton(
+                                "❌ Отменить запись", callback_data=f"cc:{int(slot_id)}"),
+                        )
+                        if can_move(slot):
+                            kb.add(types.InlineKeyboardButton(
+                                "⏰ Перенести", callback_data=f"mv:{int(slot_id)}"))
+                        cap = (f"⏰ <b>Напоминание о визите</b>\n\n"
+                               f"Здравствуйте! {when_word} ждем вас на {esc(svc)}.\n"
+                               "Пожалуйста, подтвердите запись или предупредите, "
+                               "если планы изменились.")
                         if image:
-                            kb = types.InlineKeyboardMarkup()
-                            kb.add(types.InlineKeyboardButton("📋 Мои записи", callback_data="my:list"))
                             sent = bot.send_photo(
                                 user_id, image,
-                                caption="⏰ Напоминание о записи",
+                                caption=cap,
                                 reply_markup=kb,
                             ) is not None
+                        if not sent:
+                            bot.send_message(user_id, cap,
+                                parse_mode='HTML', reply_markup=kb)
+                            sent = True
                     if not sent:
                         bot.send_message(user_id,
                             f"⏰ <b>Напоминание:</b> {text}{contact}",
                             parse_mode='HTML')
                 except Exception as e:
-                    print(f"Ошибка отправки: {e}")
+                    reason = str(e).lower()
+                    if ("bot was blocked" in reason or "chat not found" in reason
+                            or "user is deactivated" in reason):
+                        logger.warning("Напоминание %s доставить нельзя (%s) — снимаю", r_id, e)
+                        cur.execute("UPDATE reminders SET is_sent=1 WHERE id=%s", (r_id,))
+                        continue
+                    logger.warning("Напоминание %s не отправлено: %s", r_id, e)
+                    continue
                 cur.execute("UPDATE reminders SET is_sent=1 WHERE id=%s", (r_id,))
         conn.commit()
 
 
 def run_scheduler():
     schedule.every(1).minutes.do(check_reminders)
+    schedule.every(1).minutes.do(flush_error_queue)
     while True:
         try:
             schedule.run_pending()
