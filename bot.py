@@ -1261,7 +1261,11 @@ def admin_schedule_kb() -> types.InlineKeyboardMarkup:
     kb = types.InlineKeyboardMarkup(row_width=2)
     kb.row(
         types.InlineKeyboardButton("➕ Добавить слот", callback_data="adm:add_slot"),
+        types.InlineKeyboardButton("🗑 Удалить слот", callback_data="adm:delslot"),
+    )
+    kb.row(
         types.InlineKeyboardButton("📅 На неделю", callback_data="adm:gen_week"),
+        types.InlineKeyboardButton("🗑 Удалить день", callback_data="adm:deld"),
     )
     kb.row(types.InlineKeyboardButton("◀️ Назад", callback_data="adm:menu"))
     return kb
@@ -1631,27 +1635,36 @@ def cancel_visit(call, slot_id: int) -> None:
 
 
 def move_booking(old_slot_id: int, new_slot_id: int, user_id: int):
-    """Переносит запись на другой слот. True — успех, "busy" — занято, None — ошибка."""
+    """Переносит запись на другой слот.
+
+    True — успех, "busy" — занято/пересечение, "late" — меньше 2 часов, None — ошибка.
+    Слоты, проверка времени и напоминания меняются в одной транзакции.
+    """
+    now = now_local().replace(tzinfo=None)
     try:
         with get_conn() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute("SELECT id, service_id, date FROM slots WHERE id IN (%s, %s)",
+                            (old_slot_id, new_slot_id))
+                preview = {row["id"]: row for row in cur.fetchall()}
+                if old_slot_id not in preview or new_slot_id not in preview:
+                    return None
+                new_service = preview[new_slot_id]["service_id"]
+                new_date = preview[new_slot_id]["date"]
+
+                # один запрос, один порядок блокировок: меньше шансов на deadlock
                 cur.execute("""
                     SELECT id, service_id, date, time, is_booked, client_id, client_name
                     FROM slots
-                    WHERE id IN (%s, %s)
+                    WHERE id IN (%s, %s) OR (service_id = %s AND date = %s)
+                    ORDER BY id
                     FOR UPDATE
-                """, (old_slot_id, new_slot_id))
+                """, (old_slot_id, new_slot_id, new_service, new_date))
                 rows = {row["id"]: row for row in cur.fetchall()}
                 old = rows.get(old_slot_id)
                 new = rows.get(new_slot_id)
                 if not old or not new:
                     return None
-
-                cur.execute("SELECT duration, break_min FROM services WHERE id = %s",
-                            (new["service_id"],))
-                service = cur.fetchone() or {}
-                new["duration"] = service.get("duration")
-                new["break_min"] = service.get("break_min")
                 if not old["is_booked"] or old["client_id"] != user_id:
                     return None
                 if old["service_id"] != new["service_id"] or old["id"] == new["id"]:
@@ -1659,15 +1672,28 @@ def move_booking(old_slot_id: int, new_slot_id: int, user_id: int):
                 if new["is_booked"]:
                     return "busy"
 
+                moment = None
+                for slot in (old, new):
+                    try:
+                        slot_moment = datetime.strptime(
+                            f"{slot['date']} {slot['time']}", "%Y-%m-%d %H:%M")
+                    except (TypeError, ValueError):
+                        return "late"
+                    if now > slot_moment - timedelta(hours=MOVE_CUTOFF_HOURS):
+                        return "late"
+                    if slot["id"] == new_slot_id:
+                        moment = slot_moment
+
+                cur.execute("SELECT duration, break_min, name FROM services WHERE id = %s",
+                            (new["service_id"],))
+                service = cur.fetchone() or {}
+                new["duration"] = service.get("duration")
+                new["break_min"] = service.get("break_min")
+
                 length = int(new["duration"] or 0) + int(new["break_min"] or 0)
                 start = hm_to_min(new["time"])
                 end = start + length
-                cur.execute("""
-                    SELECT id, time, is_booked FROM slots
-                    WHERE service_id = %s AND date = %s
-                    FOR UPDATE
-                """, (new["service_id"], new["date"]))
-                for row in cur.fetchall():
+                for row in rows.values():
                     if row["id"] in (old_slot_id, new_slot_id) or not row["is_booked"]:
                         continue
                     busy_start = hm_to_min(row["time"])
@@ -1675,14 +1701,29 @@ def move_booking(old_slot_id: int, new_slot_id: int, user_id: int):
                         return "busy"
 
                 cur.execute(
-                    "UPDATE slots SET is_booked = 0, client_id = NULL, client_name = NULL WHERE id = %s",
-                    (old_slot_id,))
+                    "UPDATE slots SET is_booked = 0, client_id = NULL, client_name = NULL "
+                    "WHERE id = %s", (old_slot_id,))
                 cur.execute("""
                     UPDATE slots SET is_booked = 1, client_id = %s, client_name = %s
                     WHERE id = %s AND is_booked = 0
                 """, (user_id, (old["client_name"] or "")[:100], new_slot_id))
                 if cur.rowcount != 1:
                     return "busy"
+
+                # напоминания — в той же транзакции, что и перенос
+                cur.execute("DELETE FROM reminders WHERE slot_id = %s", (old_slot_id,))
+                service_name = service.get("name") or "услугу"
+                text = f"У вас запись на {esc(service_name)} к {esc(MASTER_NAME)}"
+                for kind, delta in (("confirm", timedelta(hours=24)),
+                                    ("nudge", timedelta(hours=3))):
+                    when = moment - delta
+                    if when <= now:
+                        continue
+                    cur.execute(
+                        "INSERT INTO reminders (user_id, text, remind_time, slot_id, kind) "
+                        "VALUES (%s, %s, %s, %s, %s)",
+                        (user_id, text, when.strftime("%Y-%m-%d %H:%M"), new_slot_id, kind),
+                    )
                 return True
     except Exception as exc:
         logger.exception("Ошибка переноса %s -> %s: %s", old_slot_id, new_slot_id, exc)
@@ -2598,6 +2639,7 @@ def on_callback(call):
             do_unbook(call, int(data.split(":")[1]))
         elif (data.startswith("adm:") or data.startswith("aslot:") or data.startswith("adel:")
               or data.startswith("gsvc:") or data.startswith("delsvc:")
+              or data.startswith("deld") or data.startswith("delsl")
               or data.startswith("cl:") or data.startswith("clnote:")):
             if not is_admin(user_id):
                 safe_edit(call, "⛔️ Доступно только мастеру.")
@@ -2753,6 +2795,8 @@ def show_times(call, service_id: int, date_iso: str, move_id=None, note=None) ->
     for row in all_slots_on_date(service_id, date_iso):
         if is_today and hm_to_min(row["time"]) <= now_min:
             continue
+        if move_id and not can_move({"date": date_iso, "time": row["time"]}):
+            continue
         if row["id"] in free_ids:
             cb = f"mvslot:{move_id}:{row['id']}" if move_id else f"slot:{row['id']}"
             time_buttons.append(types.InlineKeyboardButton(
@@ -2892,16 +2936,13 @@ def do_move(call, old_slot_id: int, new_slot_id: int) -> None:
         show_times(call, old_slot["service_id"], new_slot["date"], move_id=old_slot_id,
                    note="Это время только что заняли — вот актуальные окна:")
         return
+    if result == "late":
+        safe_edit(call, "⏳ <b>Слишком поздно</b>\n\nДо записи меньше 2 часов — перенос закрыт.",
+                  main_menu(user_id))
+        return
 
     new_slot = get_slot(new_slot_id) or new_slot
     booking_code = f"AB-{int(new_slot_id):04d}"
-
-    q_exec("DELETE FROM reminders WHERE slot_id = %s", (old_slot_id,))
-    try:
-        schedule_slot_reminders(new_slot_id, user_id, new_slot["service_name"],
-                                new_slot["date"], new_slot["time"])
-    except Exception as exc:
-        logger.warning("Напоминание после переноса: %s", exc)
 
     kb = types.InlineKeyboardMarkup(row_width=2)
     kb.row(
@@ -3087,6 +3128,27 @@ def do_unbook(call, slot_id: int) -> None:
 
 
 # --------------- админские callback-и ----------------
+
+def _render_delslot_day(call, service_id: int, date_iso: str, note=None) -> None:
+    service = get_service(service_id)
+    rows = q_all("""
+        SELECT id, time FROM slots
+        WHERE service_id = %s AND date = %s AND is_booked = 0
+        ORDER BY time
+    """, (service_id, date_iso))
+    kb = types.InlineKeyboardMarkup()
+    for row in rows:
+        kb.add(types.InlineKeyboardButton(
+            text=f"🗑 {row['time']}", callback_data=f"delsl1:{row['id']}"))
+    kb.add(types.InlineKeyboardButton("◀️ К дням", callback_data=f"delsl:{service_id}"))
+    head = f"🗑 <b>{esc(service['name']) if service else 'Услуга'}</b>\n📅 {fmt_date(date_iso)}\n\n"
+    if note:
+        head = f"{note}\n\n{head}"
+    if not rows:
+        safe_edit(call, head + "Свободных слотов на этот день нет.", kb)
+        return
+    safe_edit(call, head + "Нажми на время, чтобы удалить слот.", kb)
+
 
 def handle_admin_callback(call, data: str) -> None:
     user_id = call.from_user.id
@@ -3371,6 +3433,138 @@ def handle_admin_callback(call, data: str) -> None:
             safe_edit(call, "🗑 Слот удалён.", admin_menu_kb())
         else:
             safe_edit(call, "⚠️ Не удалось удалить (возможно, слот уже занят).", admin_menu_kb())
+
+    elif data == "adm:delslot":
+        kb = services_kb("delsl")
+        if not kb.keyboard:
+            safe_edit(call, "Сначала добавь хотя бы одну услугу.", admin_schedule_kb())
+            return
+        kb.add(types.InlineKeyboardButton("◀️ Назад", callback_data="adm:schedule"))
+        safe_edit(call, "🗑 <b>Удаление слота</b>\n\nВыбери услугу.", kb)
+
+    elif data.startswith("delsl:"):
+        service_id = int(data.split(":")[1])
+        service = get_service(service_id)
+        rows = q_all("""
+            SELECT date, COUNT(*) AS cnt
+            FROM slots
+            WHERE service_id = %s AND is_booked = 0 AND date >= %s
+            GROUP BY date ORDER BY date LIMIT 30
+        """, (service_id, today_str()))
+        title = f"🗑 <b>{esc(service['name']) if service else 'Услуга'}</b>\n\n"
+        if not rows:
+            kb = types.InlineKeyboardMarkup()
+            kb.add(types.InlineKeyboardButton("◀️ Назад", callback_data="adm:delslot"))
+            safe_edit(call, title + "Свободных слотов нет.", kb)
+            return
+        kb = types.InlineKeyboardMarkup()
+        buttons = [
+            types.InlineKeyboardButton(
+                text=btn_text(f"{fmt_date_short(row['date'])} · {row['cnt']}"),
+                callback_data=f"delsld:{service_id}:{row['date']}",
+            )
+            for row in rows
+        ]
+        for i in range(0, len(buttons), 2):
+            kb.row(*buttons[i:i + 2])
+        kb.row(types.InlineKeyboardButton("◀️ Назад", callback_data="adm:delslot"))
+        safe_edit(call, title + "Выбери день — покажу свободные окна.", kb)
+
+    elif data.startswith("delsld:"):
+        _, sid, date_iso = data.split(":", 2)
+        _render_delslot_day(call, int(sid), date_iso)
+
+    elif data.startswith("delsl1:"):
+        slot_id = int(data.split(":")[1])
+        row = q_one("SELECT service_id, date, time FROM slots WHERE id = %s", (slot_id,))
+        if not row:
+            safe_edit(call, "Слот уже удалён.", admin_schedule_kb())
+            return
+        deleted = q_exec("DELETE FROM slots WHERE id = %s AND is_booked = 0", (slot_id,))
+        note = (f"✅ Слот {row['time']} удалён." if deleted
+                else f"⚠️ Слот {row['time']} занят — удалить нельзя.")
+        _render_delslot_day(call, row["service_id"], row["date"], note)
+
+    elif data == "adm:deld":
+        kb = services_kb("deld")
+        if not kb.keyboard:
+            safe_edit(call, "Сначала добавь хотя бы одну услугу.", admin_schedule_kb())
+            return
+        kb.add(types.InlineKeyboardButton("◀️ Назад", callback_data="adm:schedule"))
+        safe_edit(
+            call,
+            "🗑 <b>Удаление свободных слотов</b>\n\n"
+            "Выбери услугу — покажу дни, где есть свободные окна.\n"
+            "Записи клиентов не удаляются.",
+            kb,
+        )
+
+    elif data.startswith("deld:"):
+        service_id = int(data.split(":")[1])
+        service = get_service(service_id)
+        rows = q_all("""
+            SELECT date, COUNT(*) AS cnt
+            FROM slots
+            WHERE service_id = %s AND is_booked = 0 AND date >= %s
+            GROUP BY date ORDER BY date LIMIT 30
+        """, (service_id, today_str()))
+        title = f"🗑 <b>{esc(service['name']) if service else 'Услуга'}</b>\n\n"
+        if not rows:
+            kb = types.InlineKeyboardMarkup()
+            kb.add(types.InlineKeyboardButton("◀️ Назад", callback_data="adm:deld"))
+            safe_edit(call, title + "Свободных слотов нет.", kb)
+            return
+        kb = types.InlineKeyboardMarkup()
+        buttons = [
+            types.InlineKeyboardButton(
+                text=btn_text(f"{fmt_date_short(row['date'])} · {row['cnt']}"),
+                callback_data=f"delddate:{service_id}:{row['date']}",
+            )
+            for row in rows
+        ]
+        for i in range(0, len(buttons), 2):
+            kb.row(*buttons[i:i + 2])
+        kb.row(types.InlineKeyboardButton("◀️ Назад", callback_data="adm:deld"))
+        safe_edit(call, title + "Выбери день — удалю все свободные окна этого дня.", kb)
+
+    elif data.startswith("delddate:"):
+        _, sid, date_iso = data.split(":", 2)
+        service_id = int(sid)
+        service = get_service(service_id)
+        cnt_row = q_one(
+            "SELECT COUNT(*) AS cnt FROM slots "
+            "WHERE service_id = %s AND date = %s AND is_booked = 0",
+            (service_id, date_iso))
+        cnt = cnt_row["cnt"] if cnt_row else 0
+        kb = types.InlineKeyboardMarkup()
+        if cnt:
+            kb.add(types.InlineKeyboardButton(
+                f"🗑 Удалить {cnt}", callback_data=f"deldok:{service_id}:{date_iso}"))
+        kb.add(types.InlineKeyboardButton("◀️ Назад", callback_data=f"deld:{service_id}"))
+        safe_edit(
+            call,
+            f"🗑 <b>{esc(service['name']) if service else 'Услуга'}</b>\n"
+            f"📅 {fmt_date(date_iso)}\n\n"
+            f"Свободных слотов: <b>{cnt}</b>.\n"
+            "Записи клиентов останутся на месте.\n\nУдалить весь день?",
+            kb,
+        )
+
+    elif data.startswith("deldok:"):
+        _, sid, date_iso = data.split(":", 2)
+        service_id = int(sid)
+        deleted = q_exec(
+            "DELETE FROM slots WHERE service_id = %s AND date = %s AND is_booked = 0",
+            (service_id, date_iso))
+        kb = types.InlineKeyboardMarkup()
+        kb.add(types.InlineKeyboardButton("🗑 Ещё день", callback_data=f"deld:{service_id}"))
+        kb.add(types.InlineKeyboardButton("🏠 В админку", callback_data="adm:menu"))
+        safe_edit(
+            call,
+            f"✅ Удалено слотов: <b>{deleted}</b>\n📅 {fmt_date(date_iso)}\n\n"
+            "Записи клиентов не тронуты.",
+            kb,
+        )
 
     elif data == "adm:gen_week":
         kb = services_kb("gsvc")
