@@ -122,6 +122,22 @@ BTN_ADMIN = "⚙️ Админ-панель"
 BTN_PORTFOLIO = "📁 Портфолио"
 BTN_FAQ = "💬 Вопросы и связь"
 
+MASTER_COMMANDS = (
+    ("add_photo", "добавить фото в портфолио"),
+    ("del_photo", "удалить фото из портфолио"),
+    ("broadcast", "рассылка клиентам"),
+    ("myid", "узнать свой Telegram ID"),
+    ("my_q", "посмотреть вопросы клиентов"),
+    ("edit_faq", "изменить FAQ"),
+)
+
+
+def master_commands_text() -> str:
+    return "\n".join(
+        f"🔹 <b>/{name}</b> — {description}"
+        for name, description in MASTER_COMMANDS
+    )
+
 WEEKDAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
 MAX_MSG_LEN = 3500
 
@@ -180,6 +196,27 @@ def q_exec(sql: str, params: tuple = ()) -> int:
     except Exception as exc:
         logger.exception("Ошибка q_exec: %s | SQL=%s", exc, sql)
         return -1
+
+
+def _ensure_slots_unique_index(cur) -> bool:
+    """Create the slot uniqueness index without poisoning init_db's transaction."""
+    cur.execute("SAVEPOINT slots_unique_index")
+    try:
+        cur.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_slots_unique "
+            "ON slots (service_id, date, time)"
+        )
+        cur.execute("RELEASE SAVEPOINT slots_unique_index")
+        return True
+    except Exception as exc:
+        cur.execute("ROLLBACK TO SAVEPOINT slots_unique_index")
+        cur.execute("RELEASE SAVEPOINT slots_unique_index")
+        logger.warning(
+            "Не удалось создать уникальный индекс слотов. "
+            "Проверь дубликаты (service_id, date, time); записи автоматически не удалялись: %s",
+            exc,
+        )
+        return False
 
 
 def init_db() -> None:
@@ -342,10 +379,7 @@ def init_db() -> None:
                     logger.info("Очищено старых напоминаний: %s", cur.rowcount)
                 cur.execute("CREATE INDEX IF NOT EXISTS idx_slots_lookup ON slots (service_id, date, is_booked)")
                 cur.execute("CREATE INDEX IF NOT EXISTS idx_slots_client ON slots (client_id, is_booked)")
-                try:
-                    cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_slots_unique ON slots (service_id, date, time)")
-                except Exception as exc:
-                    logger.warning("Не удалось создать уникальный индекс: %s", exc)
+                _ensure_slots_unique_index(cur)
                 for index_sql in (
                     "CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders (is_sent, remind_time)",
                     "CREATE INDEX IF NOT EXISTS idx_cancel_user ON cancellations (user_id, date)",
@@ -580,11 +614,17 @@ def generate_slots(service_id: int, start_hm: str, end_hm: str,
         while cur + timedelta(minutes=duration) <= t_end:
             times.append(cur.strftime("%H:%M"))
             cur += timedelta(minutes=step_min)
+        # Добавляем слот у конца рабочего дня только если он сохраняет
+        # полный интервал duration + break после предыдущего слота.
         final_slot = t_end - timedelta(minutes=duration)
         if final_slot >= t_start:
             final_hm = final_slot.strftime("%H:%M")
             if final_hm not in times:
-                times.append(final_hm)
+                last_start = (
+                    datetime.strptime(times[-1], "%H:%M") if times else None
+                )
+                if last_start is None or final_slot >= last_start + timedelta(minutes=step_min):
+                    times.append(final_hm)
         for hm in times:
             if day == today and hm <= now_hm:
                 continue
@@ -1204,16 +1244,115 @@ def clear_state(user_id: int) -> None:
 
 
 # ==========================================================
+#           4. ПРОСМОТР ГЛАЗАМИ КЛИЕНТА
+# ==========================================================
+
+PREVIEW_LOCK = threading.Lock()
+_preview_users: set = set()
+PREVIEW_BACK_TEXT = "⬅️ Вернуться к управлению"
+
+
+def is_preview(user_id: int) -> bool:
+    with PREVIEW_LOCK:
+        return user_id in _preview_users and is_admin(user_id)
+
+
+def set_preview(user_id: int, enabled: bool) -> None:
+    with PREVIEW_LOCK:
+        if enabled and is_admin(user_id):
+            _preview_users.add(user_id)
+        else:
+            _preview_users.discard(user_id)
+
+
+def preview_exit_kb() -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup()
+    kb.add(types.InlineKeyboardButton(
+        PREVIEW_BACK_TEXT, callback_data="preview:exit"))
+    return kb
+
+
+def add_preview_back(kb: types.InlineKeyboardMarkup) -> types.InlineKeyboardMarkup:
+    kb.row(types.InlineKeyboardButton(
+        PREVIEW_BACK_TEXT, callback_data="preview:exit"))
+    return kb
+
+
+def preview_result_kb() -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup()
+    kb.row(types.InlineKeyboardButton(
+        "⬅️ К просмотру", callback_data="preview:home"))
+    kb.add(types.InlineKeyboardButton(
+        PREVIEW_BACK_TEXT, callback_data="preview:exit"))
+    return kb
+
+
+def preview_confirm_kb(slot_id: int) -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup()
+    kb.add(types.InlineKeyboardButton(
+        "✅ Подтвердить", callback_data=f"conf:{slot_id}"))
+    kb.row(types.InlineKeyboardButton(
+        "◀️ К выбору времени", callback_data=f"chg:{slot_id}"))
+    kb.add(types.InlineKeyboardButton(
+        PREVIEW_BACK_TEXT, callback_data="preview:exit"))
+    return kb
+
+
+def clear_pending_steps(chat_id: int) -> None:
+    try:
+        bot.clear_step_handler_by_chat_id(chat_id)
+    except Exception:
+        pass
+
+
+def preview_admin_denied(chat_id: int, user_id: int) -> bool:
+    if not is_preview(user_id):
+        return False
+    send_screen(
+        chat_id,
+        "👁 <b>Режим просмотра</b>\n\n"
+        "Для выполнения действия вернитесь к управлению.",
+        preview_exit_kb(),
+    )
+    return True
+
+
+def preview_callback_denied(call, user_id: int) -> bool:
+    if not is_preview(user_id):
+        return False
+    safe_edit(
+        call,
+        "👁 <b>Режим просмотра</b>\n\n"
+        "Для выполнения действия вернитесь к управлению.",
+        preview_exit_kb(),
+    )
+    return True
+
+
+def preview_callback_allowed(data: str) -> bool:
+    """Callbacks that are strictly read-only/navigation within client preview."""
+    if data in {
+        "start:book", "start:portfolio", "faq_start",
+        "back:services", "back_to_main", "abort",
+    }:
+        return True
+    return data.startswith((
+        "svc:", "dts:", "day:", "busy:", "slot:", "skip:",
+        "conf:", "bname:", "chg:", "port:",
+    ))
+
+
+# ==========================================================
 #                    4. КЛАВИАТУРЫ
 # ==========================================================
 
-def main_menu(user_id: int) -> types.ReplyKeyboardMarkup:
+def main_menu(user_id: int):
+    if is_admin(user_id):
+        return types.ReplyKeyboardRemove()
     kb = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
     kb.row(BTN_BOOK)
     kb.row(BTN_MY, BTN_PORTFOLIO)
     kb.row(BTN_FAQ)
-    if is_admin(user_id):
-        kb.row(BTN_ADMIN)
     return kb
 
 
@@ -1243,7 +1382,14 @@ def admin_menu_kb() -> types.InlineKeyboardMarkup:
         types.InlineKeyboardButton("📊 Статистика", callback_data="adm:stats"),
         types.InlineKeyboardButton("⚙️ Ещё", callback_data="adm:more"),
     )
+    kb.row(types.InlineKeyboardButton(
+        "👁 Посмотреть глазами клиента", callback_data="preview:enter"))
     return kb
+
+
+def send_admin_panel(chat_id: int) -> None:
+    send_screen(chat_id, "⚙️ <b>Панель управления</b>\n\nВыбери раздел.",
+                admin_menu_kb())
 
 
 def admin_bookings_kb() -> types.InlineKeyboardMarkup:
@@ -1293,9 +1439,13 @@ def show_services_screen(chat_id: int, user_id: int) -> None:
     _clear_active(chat_id)
     kb = services_kb("svc")
     if not kb.keyboard:
-        send_screen(chat_id, "Пока нет доступных услуг. Загляни чуть позже.", main_menu(user_id))
+        markup = preview_exit_kb() if is_preview(user_id) else main_menu(user_id)
+        send_screen(chat_id, "Пока нет доступных услуг. Загляни чуть позже.", markup)
         return
-    kb.row(types.InlineKeyboardButton("◀️ В меню", callback_data="back_to_main"))
+    if is_preview(user_id):
+        add_preview_back(kb)
+    else:
+        kb.row(types.InlineKeyboardButton("◀️ В меню", callback_data="back_to_main"))
     send_screen(
         chat_id,
         "Шаг 1 из 5\n\n💅 <b>Выбери услугу</b>\nПокажу свободное время и цену.",
@@ -1952,11 +2102,7 @@ def show_clients_page(call, offset: int = 0) -> None:
 #                 6. КОМАНДЫ И ГЛАВНОЕ МЕНЮ
 # ==========================================================
 
-@bot.message_handler(commands=["start", "help"])
-def cmd_start(message):
-    _drop_input(message)
-    clear_state(message.from_user.id)
-    _clear_active(message.chat.id)
+def send_client_welcome(chat_id: int, user_id: int, preview: bool = False) -> None:
     text = (
         f"<b>{esc(STUDIO_NAME)}</b>\n"
         "Красота в каждой детали.\n\n"
@@ -1975,31 +2121,47 @@ def cmd_start(message):
         types.InlineKeyboardButton("📁 Портфолио", callback_data="start:portfolio"),
         types.InlineKeyboardButton("💬 Вопросы", callback_data="faq_start"),
     )
+    if preview:
+        add_preview_back(kb)
 
     photo_sent = False
     if os.path.exists(COVER_PATH):
         try:
             with open(COVER_PATH, "rb") as photo:
                 cover_message = bot.send_photo(
-                    message.chat.id,
+                    chat_id,
                     photo,
                     caption=text,
                     parse_mode="HTML",
                     reply_markup=kb,
                 )
             if cover_message:
-                _track_id(_cover_messages, message.chat.id, cover_message)
+                _track_id(_cover_messages, chat_id, cover_message)
             photo_sent = True
         except Exception as exc:
             logger.warning("Не удалось отправить обложку: %s", exc)
     if not photo_sent:
-        send_screen(message.chat.id, text, kb)
+        send_screen(chat_id, text, kb)
 
-    send_screen(
-        message.chat.id,
-        "Меню всегда под рукой 👇",
-        main_menu(message.from_user.id),
-    )
+    if not preview:
+        send_screen(
+            chat_id,
+            "Меню всегда под рукой 👇",
+            main_menu(user_id),
+        )
+
+
+@bot.message_handler(commands=["start", "help"])
+def cmd_start(message):
+    _drop_input(message)
+    clear_state(message.from_user.id)
+    _clear_active(message.chat.id)
+    if is_admin(message.from_user.id):
+        set_preview(message.from_user.id, False)
+        clear_pending_steps(message.chat.id)
+        send_admin_panel(message.chat.id)
+        return
+    send_client_welcome(message.chat.id, message.from_user.id)
 
 
 @bot.message_handler(commands=["cancel"])
@@ -2013,6 +2175,8 @@ def cmd_cancel_state(message):
 @bot.message_handler(commands=["admin"])
 def cmd_admin(message):
     _drop_input(message)
+    if preview_admin_denied(message.chat.id, message.from_user.id):
+        return
     clear_state(message.from_user.id)
     if not is_admin(message.from_user.id):
         send_screen(message.chat.id, "⛔️ Раздел доступен только мастеру.", main_menu(message.from_user.id))
@@ -2029,6 +2193,8 @@ def cmd_myid(message):
 @bot.message_handler(commands=["edit_faq"])
 def cmd_edit_faq(message):
     _drop_input(message)
+    if preview_admin_denied(message.chat.id, message.from_user.id):
+        return
     if not is_admin(message.from_user.id):
         return
     row = q_one("SELECT value FROM config WHERE key='faq_text'")
@@ -2038,6 +2204,8 @@ def cmd_edit_faq(message):
 
 
 def save_new_faq(message):
+    if preview_admin_denied(message.chat.id, message.from_user.id):
+        return
     new_text = message.text.strip()
     if len(new_text) < 10:
         send_screen(message.chat.id, "Текст слишком короткий. Попробуй ещё раз через /edit_faq.")
@@ -2050,6 +2218,8 @@ def save_new_faq(message):
 @bot.message_handler(commands=["my_q"])
 def cmd_my_questions(message):
     _drop_input(message)
+    if preview_admin_denied(message.chat.id, message.from_user.id):
+        return
     if not is_admin(message.from_user.id):
         return
     rows = q_all("SELECT id, user_id, question_text, created_at FROM questions WHERE is_answered=0 ORDER BY created_at ASC")
@@ -2071,35 +2241,31 @@ def cmd_my_questions(message):
 @bot.message_handler(commands=["info"])
 def cmd_info(message):
     _drop_input(message)
+    if preview_admin_denied(message.chat.id, message.from_user.id):
+        return
     if not is_admin(message.from_user.id):
         send_screen(message.chat.id, "⛔️ Эта команда только для мастера.")
         return
     text = (
         "📖 <b>Шпаргалка по командам мастера</b>\n\n"
-        "🔹 <b>/start</b> — перезапустить бота и обновить меню\n"
-        "🔹 <b>/add_photo</b> — добавить фото в портфолио\n"
-        "🔹 <b>/del_photo</b> — открыть портфолио для удаления фото\n"
-        "🔹 <b>/broadcast</b> — сделать рассылку всем клиентам\n"
-        "🔹 <b>/stats</b> — посмотреть статистику записей\n"
-        "🔹 <b>/reminders</b> — посмотреть активные напоминания\n"
-        "🔹 <b>/myid</b> — узнать свой Telegram ID\n"
-        "🔹 <b>/admin</b> — открыть админ-панель\n"
-        "🔹 <b>/info</b> — показать эту шпаргалку\n\n"
-        "🔹 <b>/edit_faq</b> — изменить текст «Вопросы и связь»\n\n"
-        "🔹 <b>/my_q</b> — посмотреть все новые вопросы\n\n"
-        "📍 <i>Все команды работают только для мастера.</i>"
+        + master_commands_text()
+        + "\n\n📍 <i>Все команды работают только для мастера.</i>"
     )
     send_screen(message.chat.id, text, main_menu(message.from_user.id))
 
 
 @bot.message_handler(content_types=["photo"], func=lambda m: is_admin(m.from_user.id))
 def catch_file_id(message):
+    if preview_admin_denied(message.chat.id, message.from_user.id):
+        return
     file_id = message.photo[-1].file_id
     send_screen(message.chat.id, f"<b>file_id получен:</b>\n<code>{file_id}</code>")
 
 
 @bot.message_handler(func=lambda m: m.text == BTN_ADMIN)
 def on_admin_button(message):
+    if preview_admin_denied(message.chat.id, message.from_user.id):
+        return
     _drop_tap(message)
     _drop_question_prompt(message.chat.id)
     clear_state(message.from_user.id)
@@ -2127,6 +2293,8 @@ def on_book(message):
 
 @bot.message_handler(func=lambda m: m.text == BTN_MY)
 def on_my(message):
+    if preview_admin_denied(message.chat.id, message.from_user.id):
+        return
     _drop_tap(message)
     _drop_question_prompt(message.chat.id)
     clear_state(message.from_user.id)
@@ -2135,6 +2303,8 @@ def on_my(message):
 
 @bot.message_handler(func=lambda m: m.text == BTN_CANCEL)
 def on_cancel_booking(message):
+    if preview_admin_denied(message.chat.id, message.from_user.id):
+        return
     _drop_tap(message)
     _drop_question_prompt(message.chat.id)
     clear_state(message.from_user.id)
@@ -2163,6 +2333,14 @@ def faq_contact(message):
     _drop_tap(message)
     chat_id = message.chat.id
     user_id = message.from_user.id
+    if is_preview(user_id):
+        _drop_question_prompt(chat_id)
+        clear_state(user_id)
+        _clear_active(chat_id)
+        row = q_one("SELECT value FROM config WHERE key='faq_text'")
+        faq_text = row["value"] if row else "Текст FAQ не найден."
+        send_screen(chat_id, faq_text, preview_exit_kb())
+        return
     _clear_active(chat_id)
     row = q_one("SELECT value FROM config WHERE key='faq_text'")
     faq_text = row["value"] if row else "Текст FAQ не найден."
@@ -2179,6 +2357,15 @@ def _submit_client_question(message):
     question = (message.text or "").strip()
     chat_id = message.chat.id
     user_id = message.from_user.id
+    if is_preview(user_id):
+        clear_state(user_id)
+        safe_send(
+            chat_id,
+            "👁 <b>Предварительный просмотр</b>\n\n"
+            "Вопрос не отправлен: это режим просмотра.",
+            preview_result_kb(),
+        )
+        return
     if len(question) < 3:
         safe_send(chat_id, "❓ Вопрос слишком короткий. Напиши подробнее.")
         return
@@ -2218,6 +2405,8 @@ def save_client_question(message):
 @bot.message_handler(commands=["stats"])
 def cmd_stats(message):
     _drop_input(message)
+    if preview_admin_denied(message.chat.id, message.from_user.id):
+        return
     if not is_admin(message.from_user.id):
         send_screen(message.chat.id, "⛔️ Статистика доступна только мастеру.")
         return
@@ -2279,6 +2468,8 @@ def cmd_stats(message):
 @bot.message_handler(commands=["reminders"])
 def cmd_reminders(message):
     _drop_input(message)
+    if preview_admin_denied(message.chat.id, message.from_user.id):
+        return
     if not is_admin(message.from_user.id):
         send_screen(message.chat.id, "⛔️ Доступно только мастеру.")
         return
@@ -2301,6 +2492,8 @@ def cmd_reminders(message):
 @bot.message_handler(commands=["broadcast"])
 def cmd_broadcast(message):
     _drop_input(message)
+    if preview_admin_denied(message.chat.id, message.from_user.id):
+        return
     if not is_admin(message.from_user.id):
         send_screen(message.chat.id, "⛔️ Рассылку может делать только мастер.")
         return
@@ -2329,6 +2522,8 @@ def cmd_broadcast(message):
 @bot.message_handler(commands=["dbfree"])
 def cmd_dbfree(message):
     _drop_input(message)
+    if preview_admin_denied(message.chat.id, message.from_user.id):
+        return
     if not is_admin(message.from_user.id):
         send_screen(message.chat.id, "⛔️ Доступно только мастеру.")
         return
@@ -2353,6 +2548,8 @@ def cmd_dbfree(message):
 @bot.message_handler(commands=["dbfree_yes"])
 def cmd_dbfree_yes(message):
     _drop_input(message)
+    if preview_admin_denied(message.chat.id, message.from_user.id):
+        return
     if not is_admin(message.from_user.id):
         send_screen(message.chat.id, "⛔️ Доступно только мастеру.")
         return
@@ -2364,7 +2561,8 @@ def send_portfolio_to(chat_id: int, user_id: int) -> None:
     _clear_active(chat_id)
     rows = q_all("SELECT file_id, caption FROM portfolio")
     if not rows:
-        send_screen(chat_id, "📭 В портфолио пока нет фото. Совсем скоро здесь появятся работы.", main_menu(user_id))
+        markup = preview_exit_kb() if is_preview(user_id) else main_menu(user_id)
+        send_screen(chat_id, "📭 В портфолио пока нет фото. Совсем скоро здесь появятся работы.", markup)
         return
     media_group = [types.InputMediaPhoto(media=row["file_id"]) for row in rows[:10]]
     sent = bot.send_media_group(chat_id, media_group)
@@ -2378,7 +2576,11 @@ def send_portfolio_to(chat_id: int, user_id: int) -> None:
         message_id = _message_id(sent)
         if message_id:
             ids.append(message_id)
-    final = send_screen(chat_id, "📁 Работы мастера ✨", main_menu(user_id))
+    final = send_screen(
+        chat_id,
+        "📁 Работы мастера ✨",
+        preview_exit_kb() if is_preview(user_id) else main_menu(user_id),
+    )
     if final:
         ids.append(_message_id(final))
     _portfolio_messages[chat_id] = [x for x in ids if x]
@@ -2394,6 +2596,8 @@ def show_portfolio(message):
 @bot.message_handler(commands=["add_photo"])
 def cmd_add_photo(message):
     _drop_input(message)
+    if preview_admin_denied(message.chat.id, message.from_user.id):
+        return
     if not is_admin(message.from_user.id):
         send_screen(message.chat.id, "⛔️ Добавлять фото может только мастер.")
         return
@@ -2404,6 +2608,8 @@ def cmd_add_photo(message):
 @bot.message_handler(commands=["del_photo"])
 def cmd_del_photo(message):
     _drop_input(message)
+    if preview_admin_denied(message.chat.id, message.from_user.id):
+        return
     if not is_admin(message.from_user.id):
         send_screen(message.chat.id, "🌷 Фото удалено.")
         return
@@ -2446,6 +2652,8 @@ def send_del_portfolio_chunk(chat_id, chunk, chunk_index, total_chunks):
 
 
 def save_portfolio_photo(message):
+    if preview_admin_denied(message.chat.id, message.from_user.id):
+        return
     if not message.photo:
         send_screen(message.chat.id, "❌ Пожалуйста, отправь фото.", main_menu(message.from_user.id))
         return
@@ -2475,7 +2683,34 @@ def on_callback(call):
         _drop_question_prompt(_chat.id)
 
     try:
-        if data == "start:book":
+        if data == "preview:enter":
+            if not is_admin(user_id):
+                safe_edit(call, "⛔️ Просмотр доступен только мастеру.")
+                return
+            set_preview(user_id, True)
+            clear_state(user_id)
+            clear_pending_steps(call.message.chat.id)
+            _clear_active(call.message.chat.id)
+            send_client_welcome(call.message.chat.id, user_id, preview=True)
+        elif data == "preview:exit":
+            if not is_admin(user_id):
+                safe_edit(call, "⛔️ Доступно только мастеру.")
+                return
+            set_preview(user_id, False)
+            clear_state(user_id)
+            clear_pending_steps(call.message.chat.id)
+            _clear_active(call.message.chat.id)
+            send_admin_panel(call.message.chat.id)
+        elif data == "preview:home":
+            if not is_admin(user_id) or not is_preview(user_id):
+                safe_edit(call, "⛔️ Просмотр недоступен.")
+                return
+            clear_state(user_id)
+            _clear_active(call.message.chat.id)
+            send_client_welcome(call.message.chat.id, user_id, preview=True)
+        elif is_preview(user_id) and not preview_callback_allowed(data):
+            preview_callback_denied(call, user_id)
+        elif data == "start:book":
             _drop_question_prompt(call.message.chat.id)
             clear_state(user_id)
             if not is_admin(user_id) and is_client_blacklisted(user_id):
@@ -2563,9 +2798,13 @@ def on_callback(call):
         elif data == "back:services":
             kb = services_kb("svc")
             if not kb.keyboard:
-                safe_edit(call, "Пока нет доступных услуг.", main_menu(user_id))
+                markup = preview_exit_kb() if is_preview(user_id) else main_menu(user_id)
+                safe_edit(call, "Пока нет доступных услуг.", markup)
                 return
-            kb.row(types.InlineKeyboardButton("◀️ В меню", callback_data="back_to_main"))
+            if is_preview(user_id):
+                add_preview_back(kb)
+            else:
+                kb.row(types.InlineKeyboardButton("◀️ В меню", callback_data="back_to_main"))
             safe_edit(call, "Шаг 1 из 5\n\n💅 <b>Выбери услугу</b>\nПокажу свободное время и цену.", kb)
         elif data.startswith("cal:"):
             slot_id = int(data.split(":")[1])
@@ -2583,11 +2822,17 @@ def on_callback(call):
                 reply_markup=kb,
             )
         elif data.startswith("delport:"):
+            if not is_admin(user_id):
+                safe_edit(call, "⛔️ Удалять фото может только мастер.")
+                return
             photo_id = int(data.split(":")[1])
             q_exec("DELETE FROM portfolio WHERE id=%s", (photo_id,))
             bot.answer_callback_query(call.id, "🗑️ Фото удалено. Обновляю список...")
             cmd_del_photo(call.message)
         elif data.startswith("delport_nav:"):
+            if not is_admin(user_id):
+                safe_edit(call, "⛔️ Доступно только мастеру.")
+                return
             chunk_index = int(data.split(":")[1])
             rows = q_all("SELECT id, file_id, caption FROM portfolio")
             chunk_size = 9
@@ -2595,6 +2840,9 @@ def on_callback(call):
             send_del_portfolio_chunk(call.message.chat.id, chunks[chunk_index], chunk_index, len(chunks))
             bot.answer_callback_query(call.id, "📂 Загружаю следующую партию...")
         elif data.startswith("ans_q:"):
+            if not is_admin(user_id):
+                safe_edit(call, "⛔️ Отвечать на вопросы может только мастер.")
+                return
             q_id = int(data.split(":")[1])
             row = q_one("SELECT user_id, question_text FROM questions WHERE id=%s", (q_id,))
             if not row:
@@ -2610,6 +2858,10 @@ def on_callback(call):
             row = q_one("SELECT value FROM config WHERE key='faq_text'")
             faq_text = row["value"] if row else "Текст FAQ не найден."
             kb = types.InlineKeyboardMarkup()
+            if is_preview(user_id):
+                add_preview_back(kb)
+                send_screen(chat_id, faq_text, kb)
+                return
             kb.add(types.InlineKeyboardButton("⬅️ Вернуться", callback_data="back_to_main"))
             send_screen(chat_id, faq_text, kb)
             prompt = safe_send(chat_id, "✍️ Если у тебя есть вопрос, напиши его прямо сейчас. Мастер ответит, как только освободится.")
@@ -2617,6 +2869,12 @@ def on_callback(call):
                 _track_id(_question_prompts, chat_id, prompt)
             set_state(user_id, "await_client_question")
         elif data == "back_to_main":
+            if is_preview(user_id):
+                set_preview(user_id, False)
+                clear_state(user_id)
+                _clear_active(call.message.chat.id)
+                send_admin_panel(call.message.chat.id)
+                return
             clear_state(call.from_user.id)
             _clear_active(call.message.chat.id)
             send_screen(
@@ -2625,6 +2883,15 @@ def on_callback(call):
                 main_menu(call.from_user.id),
             )
         elif data == "abort":
+            if is_preview(user_id):
+                clear_state(user_id)
+                safe_edit(
+                    call,
+                    "👁 <b>Предварительный просмотр</b>\n\n"
+                    "Реальная запись не создана.",
+                    preview_result_kb(),
+                )
+                return
             clear_state(user_id)
             _delete_user_inputs(user_id)
             kb = types.InlineKeyboardMarkup()
@@ -2640,7 +2907,9 @@ def on_callback(call):
         elif (data.startswith("adm:") or data.startswith("aslot:") or data.startswith("adel:")
               or data.startswith("gsvc:") or data.startswith("delsvc:")
               or data.startswith("deld") or data.startswith("delsl")
-              or data.startswith("cl:") or data.startswith("clnote:")):
+              or data.startswith("cl:") or data.startswith("clp:")
+              or data.startswith("clnote:") or data.startswith("bl:")
+              or data.startswith("unbl:") or data.startswith("clname:")):
             if not is_admin(user_id):
                 safe_edit(call, "⛔️ Доступно только мастеру.")
                 return
@@ -2664,6 +2933,8 @@ def on_callback(call):
 
 
 def save_master_reply(message):
+    if preview_admin_denied(message.chat.id, message.from_user.id):
+        return
     state = get_state(message.from_user.id)
     if not state or state.get("step") != "reply_to_q":
         return
@@ -2727,6 +2998,8 @@ def show_dates(call, service_id: int, offset: int = 0, move_id=None) -> None:
         back = f"mvback:{move_id}" if move_id else "back:services"
         label = "◀️ К записи" if move_id else "◀️ Назад"
         kb.add(types.InlineKeyboardButton(label, callback_data=back))
+        if is_preview(call.from_user.id):
+            add_preview_back(kb)
         safe_edit(call, f"На услугу <b>{esc(service['name'])}</b> пока нет свободного времени.", kb)
         return
 
@@ -2765,6 +3038,8 @@ def show_dates(call, service_id: int, offset: int = 0, move_id=None) -> None:
         kb.row(types.InlineKeyboardButton("◀️ К записи", callback_data=f"mvback:{move_id}"))
     else:
         kb.row(types.InlineKeyboardButton("◀️ Назад", callback_data="back:services"))
+    if is_preview(call.from_user.id):
+        add_preview_back(kb)
 
     head = ("🕒 <b>Перенос записи</b>\n\n" if move_id else "Шаг 2 из 5\n\n")
     safe_edit(
@@ -2807,6 +3082,8 @@ def show_times(call, service_id: int, date_iso: str, move_id=None, note=None) ->
 
     if not time_buttons:
         kb.add(types.InlineKeyboardButton(back_label, callback_data=back_cb))
+        if is_preview(call.from_user.id):
+            add_preview_back(kb)
         safe_edit(
             call,
             f"На {fmt_date(date_iso)} свободного времени уже нет.\n\nВыбери другой день — я рядом.",
@@ -2817,6 +3094,8 @@ def show_times(call, service_id: int, date_iso: str, move_id=None, note=None) ->
     for i in range(0, len(time_buttons), 3):
         kb.row(*time_buttons[i:i + 3])
     kb.row(types.InlineKeyboardButton(back_label, callback_data=back_cb))
+    if is_preview(call.from_user.id):
+        add_preview_back(kb)
     head = ("🕒 <b>Перенос записи</b>\n\n" if move_id else "Шаг 3 из 5\n\n")
     if note:
         head = f"{note}\n\n{head}"
@@ -2846,6 +3125,14 @@ def start_confirm(call, slot_id: int) -> None:
         safe_edit(call, "Это время только что заняли. Выбери другое.")
         return
     user_id = call.from_user.id
+    if is_preview(user_id):
+        safe_edit(
+            call,
+            confirm_text(slot, get_client_name(user_id) or "Клиент", "-")
+            + "\n\n👁 <i>Режим просмотра: реальная запись не будет создана.</i>",
+            preview_confirm_kb(slot_id),
+        )
+        return
     name = get_client_name(user_id)
     if not name:
         set_state(user_id, "await_name", slot_id=slot_id)
@@ -2975,6 +3262,15 @@ _confirm_locks = {}
 
 def do_book(call, slot_id: int) -> None:
     user_id = call.from_user.id
+    if is_preview(user_id):
+        clear_state(user_id)
+        safe_edit(
+            call,
+            "👁 <b>Предварительный просмотр</b>\n\n"
+            "Это предварительный просмотр. Реальная запись не создана.",
+            preview_result_kb(),
+        )
+        return
     if not is_admin(user_id) and is_client_blacklisted(user_id):
         safe_edit(call, "🚫 <b>Онлайн-запись недоступна</b>\n\nНапиши нам — подберём время вручную.")
         return
@@ -3150,8 +3446,34 @@ def _render_delslot_day(call, service_id: int, date_iso: str, note=None) -> None
     safe_edit(call, head + "Нажми на время, чтобы удалить слот.", kb)
 
 
+def delete_service_safely(service_id: int) -> tuple[bool, int]:
+    """Delete a service only when it has no booked slots; preserve bookings."""
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                # Блокируем слоты до проверки, чтобы параллельная запись не
+                # превратила свободный слот в занятый между проверкой и удалением.
+                cur.execute(
+                    "SELECT id, is_booked FROM slots WHERE service_id=%s ORDER BY id FOR UPDATE",
+                    (service_id,),
+                )
+                locked_slots = cur.fetchall()
+                booked_count = sum(1 for row in locked_slots if int(row[1]) == 1)
+                if booked_count:
+                    return False, booked_count
+                cur.execute("DELETE FROM slots WHERE service_id=%s AND is_booked=0", (service_id,))
+                cur.execute("DELETE FROM services WHERE id=%s", (service_id,))
+                deleted_service = cur.rowcount
+                return deleted_service == 1, 0
+    except Exception as exc:
+        logger.exception("Не удалось безопасно удалить услугу %s: %s", service_id, exc)
+        return False, 0
+
+
 def handle_admin_callback(call, data: str) -> None:
     user_id = call.from_user.id
+    if preview_callback_denied(call, user_id):
+        return
 
     if data == "adm:menu":
         clear_state(user_id)
@@ -3422,9 +3744,20 @@ def handle_admin_callback(call, data: str) -> None:
 
     elif data.startswith("delsvc:"):
         service_id = int(data.split(":")[1])
-        q_exec("DELETE FROM slots WHERE service_id=%s", (service_id,))
-        q_exec("DELETE FROM services WHERE id=%s", (service_id,))
-        safe_edit(call, "🗑 Услуга и все её слоты удалены.", admin_menu_kb())
+        deleted, booked_count = delete_service_safely(service_id)
+        if booked_count:
+            safe_edit(
+                call,
+                f"⚠️ Нельзя удалить услугу: по ней есть активные записи ({booked_count}).\n\n"
+                "Сначала перенеси или отмени эти записи, затем повтори удаление. "
+                "Сами записи и слоты не изменены.",
+                admin_menu_kb(),
+            )
+        elif deleted:
+            safe_edit(call, "🗑 Услуга и её свободные слоты удалены.", admin_menu_kb())
+        else:
+            safe_edit(call, "⚠️ Услуга не удалена. Возможно, она уже отсутствует или произошла ошибка.",
+                      admin_menu_kb())
 
     elif data.startswith("adel:"):
         slot_id = int(data.split(":")[1])
@@ -3627,22 +3960,7 @@ def handle_admin_callback(call, data: str) -> None:
                         "Шаг 1/3. Твои рабочие часы:\n<code>10:00-19:00</code>")
 
     elif data == "adm:commands":
-        text = (
-            "📖 <b>Команды мастера</b>\n\n"
-            "✧ <b>Фото:</b>\n"
-            "📸 /add_photo — добавить фото\n"
-            "🗑️ /del_photo — удалить фото\n\n"
-            "✧ <b>Рассылка:</b>\n"
-            "📢 /broadcast — рассылка\n\n"
-            "✧ <b>Статистика:</b>\n"
-            "📊 /stats — статистика\n\n"
-            "✧ <b>Настройки:</b>\n"
-            "⚙️ /admin — админ-панель\n"
-            "🆔 /myid — свой ID\n"
-            "🗓️ /reminders — ожидающие напоминания\n\n"
-            "❓ /edit_faq — изменить FAQ\n\n"
-            "💬 /my_q — посмотреть вопросы"
-        )
+        text = "📖 <b>Команды мастера</b>\n\n" + master_commands_text()
         safe_edit(call, text, admin_more_kb())
 
     elif data.startswith("aslot:"):
@@ -3665,6 +3983,15 @@ def on_text(message):
     user_id = message.from_user.id
     text = (message.text or "").strip()
     state = get_state(user_id)
+
+    if is_preview(user_id):
+        safe_send(
+            message.chat.id,
+            "👁 <b>Предварительный просмотр</b>\n\n"
+            "Действия в просмотре не изменяют данные.",
+            preview_result_kb(),
+        )
+        return
 
     if not state:
         _kb_ask = types.InlineKeyboardMarkup()
@@ -4142,7 +4469,28 @@ def run_scheduler():
         time.sleep(1)
 
 
-threading.Thread(target=run_scheduler, daemon=True).start()
+_scheduler_thread = None
+_scheduler_lock = threading.Lock()
+
+
+def scheduler_disabled() -> bool:
+    raw = (os.getenv("BOT_DISABLE_SCHEDULER") or "").strip().lower()
+    return raw in ("1", "true", "yes")
+
+
+def start_scheduler() -> bool:
+    global _scheduler_thread
+    if scheduler_disabled():
+        logger.info("Планировщик отключён: BOT_DISABLE_SCHEDULER")
+        return False
+    with _scheduler_lock:
+        if _scheduler_thread is not None and _scheduler_thread.is_alive():
+            return False
+        _scheduler_thread = threading.Thread(
+            target=run_scheduler, daemon=True, name="scheduler")
+        _scheduler_thread.start()
+        logger.info("Планировщик запущен")
+        return True
 
 
 # ==========================================================
@@ -4185,6 +4533,7 @@ def start_web_server() -> None:
 def main() -> None:
     init_db()
     start_web_server()
+    start_scheduler()
 
     try:
         me = bot.get_me()
