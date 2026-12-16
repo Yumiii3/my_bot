@@ -727,6 +727,17 @@ def _pop_id(store: dict, chat_id: int):
     return _message_id(value)
 
 
+def _pop_ids(store: dict, chat_id: int):
+    """Извлекает все ID из хранилища, поддерживая одиночные ID и списки."""
+    value = store.pop(chat_id, None)
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple, set)):
+        return [mid for item in value if (mid := _message_id(item))]
+    mid = _message_id(value)
+    return [mid] if mid else []
+
+
 def _safe_delete(chat_id: int, message_id) -> None:
     message_id = _message_id(message_id)
     if not message_id:
@@ -821,16 +832,16 @@ def _drop_input(message) -> None:
 
 
 def _drop_question_prompt(chat_id: int) -> None:
-    """Убирает приглашение написать вопрос, если клиент ушёл в другой раздел."""
-    _delete_ids(chat_id, [_pop_id(_question_prompts, chat_id)])
+    """Убирает все приглашения написать вопрос, если клиент ушёл в другой раздел."""
+    _delete_ids(chat_id, _pop_ids(_question_prompts, chat_id))
 
 
 def _clear_active(chat_id: int) -> None:
     ids = []
     ids.extend(_user_inputs.pop(chat_id, []))
     ids.extend(_portfolio_messages.pop(chat_id, []))
-    ids.append(_pop_id(_cover_messages, chat_id))
-    ids.append(_pop_id(_question_prompts, chat_id))
+    ids.extend(_pop_ids(_cover_messages, chat_id))
+    ids.extend(_pop_ids(_question_prompts, chat_id))
     ids.append(_screen_clear(chat_id))
     _delete_ids(chat_id, ids)
 
@@ -839,7 +850,7 @@ def _cleanup_question(chat_id: int, keep_message_id, extra_user_message_id=None)
     ids = list(_user_inputs.pop(chat_id, []))
     if extra_user_message_id:
         ids.append(extra_user_message_id)
-    ids.append(_pop_id(_question_prompts, chat_id))
+    ids.extend(_pop_ids(_question_prompts, chat_id))
     old_screen = _screen_clear(chat_id)
     keep = _message_id(keep_message_id)
     if old_screen and _message_id(old_screen) != keep:
