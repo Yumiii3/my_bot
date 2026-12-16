@@ -72,11 +72,45 @@ class MenuTest(unittest.TestCase):
         self.assertIn("👁 Посмотреть глазами клиента", labels(kb))
         self.assertEqual(kb.keyboard[-1][0].callback_data, "preview:enter")
 
+    def test_admin_reply_keyboard_contains_all_panel_sections(self):
+        kb = app.admin_reply_menu()
+        self.assertEqual(
+            labels(kb),
+            ["📅 Записи", "🗓 Расписание", "🧾 Услуги", "👥 Клиенты",
+             "📊 Статистика", "⚙️ Ещё", "👁 Посмотреть глазами клиента"],
+        )
+        self.assertIsInstance(kb, app.types.ReplyKeyboardMarkup)
+
+    def test_admin_more_has_no_duplicate_faq_button(self):
+        kb = app.admin_more_kb()
+        self.assertEqual(labels(kb), ["📖 Команды", "◀️ Назад"])
+
+    def test_admin_reply_keyboard_action_routes_to_existing_admin_handler(self):
+        msg = message(999, "📅 Записи")
+        with mock.patch.object(app, "get_state", return_value=None), \
+                mock.patch.object(app, "_drop_tap"), \
+                mock.patch.object(app, "_drop_question_prompt"), \
+                mock.patch.object(app, "clear_state"), \
+                mock.patch.object(app, "_clear_active"), \
+                mock.patch.object(app, "handle_admin_callback") as handle:
+            app.on_text(msg)
+        handle.assert_called_once()
+        self.assertEqual(handle.call_args.args[1], "adm:bookings")
+
+    def test_preview_client_reply_keyboard_has_return_button(self):
+        kb = app.preview_client_reply_menu()
+        self.assertEqual(
+            labels(kb),
+            ["📅 Записаться", "📁 Портфолио", "💬 Вопросы и связь",
+             "⬅️ Вернуться к управлению"],
+        )
+
 
 class PreviewTest(unittest.TestCase):
     def tearDown(self):
         app.set_preview(999, False)
         app.clear_state(999)
+        app._question_prompts.pop(999, None)
 
     def test_client_cannot_enter_preview(self):
         with mock.patch.object(app, "safe_edit") as safe_edit, \
@@ -135,18 +169,37 @@ class PreviewTest(unittest.TestCase):
         kb = send_screen.call_args.args[2]
         self.assertIn("⬅️ Вернуться к управлению", labels(kb))
 
-    def test_preview_faq_has_back_and_no_question_state(self):
+    def test_reply_button_returns_from_preview_and_cleans_client_screen(self):
+        app.set_preview(999, True)
+        msg = message(999, "⬅️ Вернуться к управлению")
+        with mock.patch.object(app, "_drop_tap") as drop_tap, \
+                mock.patch.object(app, "_drop_question_prompt") as drop_prompt, \
+                mock.patch.object(app, "clear_state") as clear_state, \
+                mock.patch.object(app, "clear_pending_steps") as clear_steps, \
+                mock.patch.object(app, "_clear_active") as clear_active, \
+                mock.patch.object(app, "send_admin_panel") as send_panel:
+            app.on_preview_back_button(msg)
+        drop_tap.assert_called_once_with(msg)
+        drop_prompt.assert_called_once_with(999)
+        clear_state.assert_called_once_with(999)
+        clear_steps.assert_called_once_with(999)
+        clear_active.assert_called_once_with(999)
+        send_panel.assert_called_once_with(999)
+        self.assertFalse(app.is_preview(999))
+
+    def test_preview_faq_has_back_and_tracks_question_prompt(self):
         app.set_preview(999, True)
         with mock.patch.object(app, "q_one", return_value={"value": "FAQ"}), \
                 mock.patch.object(app, "send_screen") as send_screen, \
-                mock.patch.object(app, "safe_send") as safe_send, \
+                mock.patch.object(app, "safe_send", return_value=None) as safe_send, \
                 mock.patch.object(app, "set_state") as set_state, \
                 mock.patch.object(app, "_clear_active"), \
                 mock.patch.object(app, "_drop_question_prompt"), \
                 mock.patch.object(app.bot, "answer_callback_query"):
             app.on_callback(call("faq_start", 999))
-        set_state.assert_not_called()
-        safe_send.assert_not_called()
+        set_state.assert_called_once_with(999, "await_client_question")
+        safe_send.assert_called_once()
+        self.assertIn("✍️ Если у тебя есть вопрос", safe_send.call_args.args[1])
         self.assertIn("⬅️ Вернуться к управлению",
                       labels(send_screen.call_args.args[2]))
 
@@ -229,7 +282,7 @@ class PreviewTest(unittest.TestCase):
                 mock.patch.object(app, "q_exec") as q_exec, \
                 mock.patch.object(app, "_drop_tap"), \
                 mock.patch.object(app, "send_screen") as send_screen, \
-                mock.patch.object(app, "safe_send") as safe_send, \
+                mock.patch.object(app, "safe_send", return_value=SimpleNamespace(message_id=322)) as safe_send, \
                 mock.patch.object(app, "set_state") as set_state:
             app.faq_contact(message(999, "Вопросы"))
 
@@ -241,8 +294,9 @@ class PreviewTest(unittest.TestCase):
         q_exec.assert_called_once()
         self.assertIn("DELETE FROM chat_screens", q_exec.call_args.args[0])
         self.assertNotIn("questions", q_exec.call_args.args[0])
-        safe_send.assert_not_called()
-        set_state.assert_not_called()
+        safe_send.assert_called_once()
+        set_state.assert_called_once_with(999, "await_client_question")
+        self.assertIn("✍️ Если у тебя есть вопрос", safe_send.call_args.args[1])
         self.assertEqual(send_screen.call_args.args[1], "FAQ")
         self.assertIn("⬅️ Вернуться к управлению",
                       labels(send_screen.call_args.args[2]))
@@ -291,6 +345,7 @@ class CommandsTest(unittest.TestCase):
         expected = {"/add_photo", "/del_photo", "/broadcast",
                     "/myid", "/my_q", "/edit_faq"}
         self.assertEqual({token for token in expected if token in text}, expected)
+        self.assertIn("/edit_faq - изменить текст вопросы и связь", text)
         for absent in ("/stats", "/admin", "/reminders"):
             self.assertNotIn(absent, text)
 
