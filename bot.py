@@ -12,6 +12,7 @@ import html
 import time
 import logging
 import threading
+from types import SimpleNamespace
 import schedule
 import pytz
 import urllib.parse
@@ -128,13 +129,13 @@ MASTER_COMMANDS = (
     ("broadcast", "рассылка клиентам"),
     ("myid", "узнать свой Telegram ID"),
     ("my_q", "посмотреть вопросы клиентов"),
-    ("edit_faq", "изменить FAQ"),
+    ("edit_faq", "изменить текст вопросы и связь"),
 )
 
 
 def master_commands_text() -> str:
     return "\n".join(
-        f"🔹 <b>/{name}</b> — {description}"
+        f"🔹 <b>/{name}</b> - {description}"
         for name, description in MASTER_COMMANDS
     )
 
@@ -1287,6 +1288,14 @@ def preview_result_kb() -> types.InlineKeyboardMarkup:
     return kb
 
 
+def preview_client_reply_menu() -> types.ReplyKeyboardMarkup:
+    kb = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
+    kb.row(BTN_BOOK)
+    kb.row(BTN_PORTFOLIO, BTN_FAQ)
+    kb.row(PREVIEW_BACK_TEXT)
+    return kb
+
+
 def preview_confirm_kb(slot_id: int) -> types.InlineKeyboardMarkup:
     kb = types.InlineKeyboardMarkup()
     kb.add(types.InlineKeyboardButton(
@@ -1346,9 +1355,19 @@ def preview_callback_allowed(data: str) -> bool:
 #                    4. КЛАВИАТУРЫ
 # ==========================================================
 
+def admin_reply_menu() -> types.ReplyKeyboardMarkup:
+    """Постоянная клавиатура мастера с теми же разделами, что и админ-панель."""
+    kb = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
+    kb.row("📅 Записи", "🗓 Расписание")
+    kb.row("🧾 Услуги", "👥 Клиенты")
+    kb.row("📊 Статистика", "⚙️ Ещё")
+    kb.row("👁 Посмотреть глазами клиента")
+    return kb
+
+
 def main_menu(user_id: int):
     if is_admin(user_id):
-        return types.ReplyKeyboardRemove()
+        return admin_reply_menu()
     kb = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
     kb.row(BTN_BOOK)
     kb.row(BTN_MY, BTN_PORTFOLIO)
@@ -1388,8 +1407,11 @@ def admin_menu_kb() -> types.InlineKeyboardMarkup:
 
 
 def send_admin_panel(chat_id: int) -> None:
-    send_screen(chat_id, "⚙️ <b>Панель управления</b>\n\nВыбери раздел.",
-                admin_menu_kb())
+    send_screen(
+        chat_id,
+        "⚙️ <b>Панель управления</b>\n\nВыбери раздел на клавиатуре ниже.",
+        admin_reply_menu(),
+    )
 
 
 def admin_bookings_kb() -> types.InlineKeyboardMarkup:
@@ -1430,7 +1452,6 @@ def admin_services_kb() -> types.InlineKeyboardMarkup:
 def admin_more_kb() -> types.InlineKeyboardMarkup:
     kb = types.InlineKeyboardMarkup()
     kb.add(types.InlineKeyboardButton("📖 Команды", callback_data="adm:commands"))
-    kb.add(types.InlineKeyboardButton("❓ Текст FAQ", callback_data="adm:faq"))
     kb.add(types.InlineKeyboardButton("◀️ Назад", callback_data="adm:menu"))
     return kb
 
@@ -2143,7 +2164,13 @@ def send_client_welcome(chat_id: int, user_id: int, preview: bool = False) -> No
     if not photo_sent:
         send_screen(chat_id, text, kb)
 
-    if not preview:
+    if preview:
+        send_screen(
+            chat_id,
+            "Меню клиента всегда под рукой 👇",
+            preview_client_reply_menu(),
+        )
+    else:
         send_screen(
             chat_id,
             "Меню всегда под рукой 👇",
@@ -2181,7 +2208,7 @@ def cmd_admin(message):
     if not is_admin(message.from_user.id):
         send_screen(message.chat.id, "⛔️ Раздел доступен только мастеру.", main_menu(message.from_user.id))
         return
-    send_screen(message.chat.id, "⚙️ <b>Админ-панель</b>\n\nВыбери раздел.", admin_menu_kb())
+    send_admin_panel(message.chat.id)
 
 
 @bot.message_handler(commands=["myid"])
@@ -2199,7 +2226,7 @@ def cmd_edit_faq(message):
         return
     row = q_one("SELECT value FROM config WHERE key='faq_text'")
     current_text = row["value"] if row else "Текст не найден."
-    send_screen(message.chat.id, f"📖 <b>Текущий текст FAQ:</b>\n\n{current_text}\n\n✏️ Отправь новый текст для FAQ (одним сообщением):")
+    send_screen(message.chat.id, f"💬 <b>Текущий текст «Вопросы и связь»:</b>\n\n{current_text}\n\n✏️ Отправь новый текст «Вопросы и связь» (одним сообщением):")
     bot.register_next_step_handler(message, save_new_faq)
 
 
@@ -2212,7 +2239,7 @@ def save_new_faq(message):
         return
     q_exec("UPDATE config SET value=%s WHERE key='faq_text'", (new_text,))
     _drop_input(message)
-    send_screen(message.chat.id, "✅ Текст FAQ обновлён!")
+    send_screen(message.chat.id, "✅ Текст «Вопросы и связь» обновлён!")
 
 
 @bot.message_handler(commands=["my_q"])
@@ -2262,6 +2289,19 @@ def catch_file_id(message):
     send_screen(message.chat.id, f"<b>file_id получен:</b>\n<code>{file_id}</code>")
 
 
+@bot.message_handler(func=lambda m: m.text == PREVIEW_BACK_TEXT)
+def on_preview_back_button(message):
+    if not is_admin(message.from_user.id) or not is_preview(message.from_user.id):
+        return
+    _drop_tap(message)
+    _drop_question_prompt(message.chat.id)
+    clear_state(message.from_user.id)
+    set_preview(message.from_user.id, False)
+    clear_pending_steps(message.chat.id)
+    _clear_active(message.chat.id)
+    send_admin_panel(message.chat.id)
+
+
 @bot.message_handler(func=lambda m: m.text == BTN_ADMIN)
 def on_admin_button(message):
     if preview_admin_denied(message.chat.id, message.from_user.id):
@@ -2273,7 +2313,7 @@ def on_admin_button(message):
         send_screen(message.chat.id, "⛔️ Раздел доступен только мастеру.", main_menu(message.from_user.id))
         return
     _clear_active(message.chat.id)
-    send_screen(message.chat.id, "⚙️ <b>Админ-панель</b>\n\nВыбери раздел.", admin_menu_kb())
+    send_admin_panel(message.chat.id)
 
 
 @bot.message_handler(func=lambda m: m.text == BTN_BOOK)
@@ -2340,6 +2380,10 @@ def faq_contact(message):
         row = q_one("SELECT value FROM config WHERE key='faq_text'")
         faq_text = row["value"] if row else "Текст FAQ не найден."
         send_screen(chat_id, faq_text, preview_exit_kb())
+        prompt = safe_send(chat_id, "✍️ Если у тебя есть вопрос, напиши его прямо сейчас. Мастер ответит, как только освободится.")
+        if prompt:
+            _track_id(_question_prompts, chat_id, prompt)
+            set_state(user_id, "await_client_question")
         return
     _clear_active(chat_id)
     row = q_one("SELECT value FROM config WHERE key='faq_text'")
@@ -2350,7 +2394,7 @@ def faq_contact(message):
     prompt = safe_send(chat_id, "✍️ Если у тебя есть вопрос, напиши его прямо сейчас. Мастер ответит, как только освободится.")
     if prompt:
         _track_id(_question_prompts, chat_id, prompt)
-    set_state(user_id, "await_client_question")
+        set_state(user_id, "await_client_question")
 
 
 def _submit_client_question(message):
@@ -2359,6 +2403,8 @@ def _submit_client_question(message):
     user_id = message.from_user.id
     if is_preview(user_id):
         clear_state(user_id)
+        _drop_question_prompt(chat_id)
+        _safe_delete(chat_id, getattr(message, "message_id", None))
         safe_send(
             chat_id,
             "👁 <b>Предварительный просмотр</b>\n\n"
@@ -2680,7 +2726,10 @@ def on_callback(call):
     user_id = call.from_user.id
     _chat = getattr(call.message, "chat", None)
     if _chat is not None:
+        had_question_prompt = bool(_question_prompts.get(_chat.id))
         _drop_question_prompt(_chat.id)
+        if had_question_prompt:
+            clear_state(user_id)
 
     try:
         if data == "preview:enter":
@@ -2861,13 +2910,17 @@ def on_callback(call):
             if is_preview(user_id):
                 add_preview_back(kb)
                 send_screen(chat_id, faq_text, kb)
+                prompt = safe_send(chat_id, "✍️ Если у тебя есть вопрос, напиши его прямо сейчас. Мастер ответит, как только освободится.")
+                if prompt:
+                    _track_id(_question_prompts, chat_id, prompt)
+                    set_state(user_id, "await_client_question")
                 return
             kb.add(types.InlineKeyboardButton("⬅️ Вернуться", callback_data="back_to_main"))
             send_screen(chat_id, faq_text, kb)
             prompt = safe_send(chat_id, "✍️ Если у тебя есть вопрос, напиши его прямо сейчас. Мастер ответит, как только освободится.")
             if prompt:
                 _track_id(_question_prompts, chat_id, prompt)
-            set_state(user_id, "await_client_question")
+                set_state(user_id, "await_client_question")
         elif data == "back_to_main":
             if is_preview(user_id):
                 set_preview(user_id, False)
@@ -3477,7 +3530,8 @@ def handle_admin_callback(call, data: str) -> None:
 
     if data == "adm:menu":
         clear_state(user_id)
-        safe_edit(call, "⚙️ <b>Админ-панель</b>\n\nВыбери раздел.", admin_menu_kb())
+        _clear_active(call.message.chat.id)
+        send_admin_panel(call.message.chat.id)
 
     elif data == "adm:bookings":
         clear_state(user_id)
@@ -3494,11 +3548,6 @@ def handle_admin_callback(call, data: str) -> None:
     elif data == "adm:more":
         clear_state(user_id)
         safe_edit(call, "⚙️ <b>Ещё</b>\n\nПолезные разделы.", admin_more_kb())
-
-    elif data == "adm:faq":
-        row = q_one("SELECT value FROM config WHERE key='faq_text'")
-        faq_text = row["value"] if row else "Текст FAQ не найден."
-        safe_edit(call, f"❓ <b>Текст FAQ</b>\n\n{faq_text}", admin_more_kb())
 
     elif data == "adm:add_service":
         set_state(user_id, "svc_name")
@@ -3984,13 +4033,55 @@ def on_text(message):
     text = (message.text or "").strip()
     state = get_state(user_id)
 
+    # Кнопки постоянной клавиатуры мастера работают и во время незавершённого ввода.
+    if is_admin(user_id) and not is_preview(user_id):
+        admin_actions = {
+            "📅 Записи": "adm:bookings",
+            "🗓 Расписание": "adm:schedule",
+            "🧾 Услуги": "adm:services",
+            "👥 Клиенты": "adm:clients",
+            "📊 Статистика": "adm:stats",
+            "⚙️ Ещё": "adm:more",
+            "👁 Посмотреть глазами клиента": "preview:enter",
+        }
+        action = admin_actions.get(text)
+        if action:
+            _drop_tap(message)
+            _drop_question_prompt(message.chat.id)
+            clear_state(user_id)
+            _clear_active(message.chat.id)
+            fake_message = SimpleNamespace(
+                chat=message.chat, message_id=message.message_id,
+                photo=None, document=None, video=None,
+            )
+            fake_call = SimpleNamespace(
+                id=None, data=action,
+                from_user=message.from_user, message=fake_message,
+            )
+            if action == "preview:enter":
+                set_preview(user_id, True)
+                clear_pending_steps(message.chat.id)
+                send_client_welcome(message.chat.id, user_id, preview=True)
+            else:
+                handle_admin_callback(fake_call, action)
+            return
+
+    # При уходе из ввода вопроса по Reply-кнопке удаляем приглашение и состояние.
+    if state and state.get("step") == "await_client_question":
+        if text in {BTN_BOOK, BTN_MY, BTN_CANCEL, BTN_PORTFOLIO, BTN_FAQ, BTN_ADMIN}:
+            clear_state(user_id)
+            _drop_question_prompt(message.chat.id)
+
     if is_preview(user_id):
-        safe_send(
-            message.chat.id,
-            "👁 <b>Предварительный просмотр</b>\n\n"
-            "Действия в просмотре не изменяют данные.",
-            preview_result_kb(),
-        )
+        if state and state.get("step") == "await_client_question":
+            _submit_client_question(message)
+        else:
+            safe_send(
+                message.chat.id,
+                "👁 <b>Предварительный просмотр</b>\\n\\n"
+                "Действия в просмотре не изменяют данные.",
+                preview_result_kb(),
+            )
         return
 
     if not state:
