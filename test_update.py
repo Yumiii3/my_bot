@@ -111,6 +111,32 @@ class PreviewTest(unittest.TestCase):
         app.set_preview(999, False)
         app.clear_state(999)
         app._question_prompts.pop(999, None)
+        app._cover_messages.pop(999, None)
+        app._user_inputs.pop(999, None)
+        app._portfolio_messages.pop(999, None)
+
+    def test_clear_active_deletes_all_preview_cover_and_prompt_messages(self):
+        chat_id = 999
+        app._cover_messages[chat_id] = [11, 12]
+        app._question_prompts[chat_id] = [13, 14]
+        app._user_inputs[chat_id] = [15]
+        app._portfolio_messages[chat_id] = [16]
+        with mock.patch.object(app, "_screen_clear", return_value=17), \
+                mock.patch.object(app.bot, "delete_message") as delete_message:
+            app._clear_active(chat_id)
+        deleted = {call.args[1] for call in delete_message.call_args_list}
+        self.assertEqual(deleted, {11, 12, 13, 14, 15, 16, 17})
+        self.assertNotIn(chat_id, app._cover_messages)
+        self.assertNotIn(chat_id, app._question_prompts)
+
+    def test_drop_question_prompt_deletes_all_tracked_prompts(self):
+        chat_id = 999
+        app._question_prompts[chat_id] = [21, 22]
+        with mock.patch.object(app.bot, "delete_message") as delete_message:
+            app._drop_question_prompt(chat_id)
+        deleted = {call.args[1] for call in delete_message.call_args_list}
+        self.assertEqual(deleted, {21, 22})
+        self.assertNotIn(chat_id, app._question_prompts)
 
     def test_client_cannot_enter_preview(self):
         with mock.patch.object(app, "safe_edit") as safe_edit, \
